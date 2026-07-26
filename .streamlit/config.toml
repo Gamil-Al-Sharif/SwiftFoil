@@ -1,0 +1,15 @@
+[theme]
+# Primary accent color (aerospace blue)
+primaryColor = "#00BFFF"
+
+# Background color for the main content area (sleek modern white/gray for light mode)
+backgroundColor = "#f8f9fa"
+
+# Background color for the sidebar and widgets (crisp white)
+secondaryBackgroundColor = "#ffffff"
+
+# Text color (deep slate gray)
+textColor = "#1e293b"
+
+# Font (modern sans-serif)
+font = "sans serif"
