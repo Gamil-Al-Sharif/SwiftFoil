@@ -599,349 +599,6 @@ def run_sweep(
 ) -> List[dict]:
     """
     Executes a multi-point aerodynamic sweep.
-    For viscous alpha sweeps, uses the two-pass neighbour-interpolation engine.
-    Maintains Boundary Layer state memory between contiguous points to vastly
-    accelerate Newton-Raphson convergence and navigate complex stall regimes.
-    """
-    results = []
-    base_alpha = base_args.alpha if base_args.alpha is not None else 0.0
-    base_cl = base_args.cl
-    base_re = base_args.re if base_args.re > 0 else 1e5
-    base_ma = base_args.mach
-
-    # Matrix Table Header
-    header = f"{'Iter':>6} | {'Alpha':>7} | {'Cl':>8} | {'Cd':>8} | {'Cm':>8}"
-    if foil.geom.xzhinge is not None:
-        header += f" | {'Ch':>8}"
-    if visc_flag:
-        header += f" | {'L/D':>7} | {'Xt_Up':>6} | {'Xt_Lo':>6}"
-
-    print(header)
-    print("-" * len(header))
-
-    # Temporarily silence verbose inner-solver logs to keep the sweep table clean
-    orig_verb, orig_doplot = foil.param.verb, foil.param.doplot
-    foil.param.verb = 0
-    foil.param.doplot = False
-
-    # --------------------------------------------------------------------------
-    # VECTORIZED SWEEP PRE-SEEDING (NEW Optimization)
-    # --------------------------------------------------------------------------
-    # Pre-compute the entire polar using the Neural Engine in one forward pass.
-    # This provides high-fidelity starting guesses for EVERY point in the sweep.
-    nres = None
-    if visc_flag and (sweep_mode == "alpha" or sweep_mode == "cl"):
-        from .neural_init import run_neural_inference
-
-        try:
-            target_alphas = sweep_vals
-            if sweep_mode == "cl":
-                # For Cl sweeps, we must first map target Cl -> Alpha using a dense Neural Polar
-                ref_alphas = np.linspace(-8, 22, 61)
-                ref_res = run_neural_inference(
-                    ref_alphas,
-                    base_args.re,
-                    base_args.ncrit,
-                    base_args.xtr[0],
-                    base_args.xtr[1],
-                    foil.foil.x[0, :],
-                    foil.foil.x[1, :],
-                    force_fallback=True,
-                )
-                from scipy.interpolate import interp1d
-
-                # Sort for interpolation safety
-                sort_idx = np.argsort(ref_res["CL"])
-                cl_to_alpha = interp1d(
-                    ref_res["CL"][sort_idx],
-                    ref_alphas[sort_idx],
-                    kind="linear",
-                    fill_value="extrapolate",
-                )
-                target_alphas = cl_to_alpha(sweep_vals)
-
-            nres = run_neural_inference(
-                target_alphas,
-                base_args.re,
-                base_args.ncrit,
-                base_args.xtr[0],
-                base_args.xtr[1],
-                foil.foil.x[0, :],
-                foil.foil.x[1, :],
-                force_fallback=True,
-            )
-            nres["target_alphas"] = target_alphas
-        except:
-            nres = None
-
-    # --------------------------------------------------------------------------
-    # CENTER-OUTWARD SWEEP SCHEDULING
-    # --------------------------------------------------------------------------
-    # Always start at the point closest to alpha=0 (most benign for the solver).
-    # This ensures a clean attached-flow cold start, then warm-continuation outward.
-    exec_indices = list(range(len(sweep_vals)))
-    forward_pass = exec_indices
-    backward_pass = []
-    if len(sweep_vals) > 1:
-        diffs = np.diff(sweep_vals)
-        if np.all(diffs >= 0) or np.all(diffs <= 0):
-            # Pick the index with smallest |alpha| (or midpoint if all same sign)
-            zero_idx = int(np.argmin(np.abs(sweep_vals)))
-            forward_pass = list(range(zero_idx, len(sweep_vals)))
-            backward_pass = list(range(zero_idx - 1, -1, -1))
-            exec_indices = forward_pass + backward_pass
-
-    prev_conv = False
-    last_conv_alpha = sweep_vals[int(np.argmin(np.abs(sweep_vals)))]  # start near zero
-    # Pre-allocate results list to maintain original order for the returned list
-    unordered_results = [None] * len(sweep_vals)
-
-    for step_idx, i in enumerate(exec_indices):
-        val = sweep_vals[i]
-        
-        # IBL MEMORY: Initialize a blank boundary layer on the very first step,
-        # when switching passes (e.g. jumping from +20 back to -1), 
-        # OR if the previous step failed to converge.
-        is_pass_switch = (step_idx == len(forward_pass)) if 'forward_pass' in locals() else False
-        foil.oper.initbl = (step_idx == 0) or is_pass_switch or (not prev_conv)
-        foil.oper.redowake = not foil.oper.initbl
-
-        run_a, run_c, run_r, run_m = base_alpha, base_cl, base_re, base_ma
-        if sweep_mode == "alpha":
-            run_a, run_c = val, None
-        elif sweep_mode == "cl":
-            run_a, run_c = 0.0, val
-        elif sweep_mode == "re":
-            run_r = val
-        elif sweep_mode == "mach":
-            run_m = val
-
-        # STAGNATION SINGULARITY PREVENTION:
-        # A perfectly symmetric airfoil at precisely 0.0 Alpha causes a
-        # division-by-zero math crash. We offset it by 0.001 degrees.
-        if run_a == 0.0 and run_c is None:
-            run_a = 0.001
-        if run_c == 0.0 and run_a is None:
-            run_c = 0.0001
-
-        if run_c is not None:
-            foil.setoper(cl=run_c, Re=run_r, Ma=run_m, visc=visc_flag)
-        else:
-            foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
-
-        # ── SWEEP-OPTIMIZED SOLVE STRATEGY ──────────────────────────────────────
-        is_cold = foil.oper.initbl
-        orig_niglob = foil.param.niglob
-
-        # Cold starts (first point or pass-switch) get a larger Newton budget.
-        # High-camber airfoils need more iterations to converge from scratch.
-        if is_cold:
-            foil.param.niglob = max(200, orig_niglob * 2)
-
-        # For cold starts: pre-inject neural BL profile before Newton begins.
-        if is_cold and visc_flag and nres is not None and sweep_mode in ("alpha", "cl"):
-            if sweep_mode == "cl":
-                foil.oper.alpha = float(nres["target_alphas"][i])
-            foil.oper.use_neural = True
-        else:
-            foil.oper.use_neural = False
-
-        # Attempt 1: Direct solve (warm-started or neural-seeded)
-        try:
-            foil.solve(smart_step=False)
-        except:
-            pass
-
-        foil.param.niglob = orig_niglob  # restore for sub-steps and retries
-
-        # Attempt 2: If warm-start failed, try sub-step continuation.
-        # Walk half-steps from the last known good alpha toward target alpha,
-        # building a better warm-start state before re-attempting the target.
-        if not foil.glob.conv and not is_cold and sweep_mode == "alpha":
-            step_size = abs(val - last_conv_alpha)
-            if step_size > 0.05:  # Only sub-step if there's a real gap to bridge
-                n_sub = max(2, int(np.ceil(step_size / 0.5)))  # ~0.5° sub-steps
-                sub_alphas = np.linspace(last_conv_alpha, val, n_sub + 1)[1:]  # exclude start
-                for sub_a in sub_alphas[:-1]:  # Walk intermediate sub-steps
-                    foil.oper.initbl = False
-                    foil.oper.redowake = True
-                    foil.oper.use_neural = False
-                    foil.setoper(alpha=sub_a, Re=run_r, Ma=run_m, visc=visc_flag)
-                    try:
-                        foil.solve(smart_step=False)
-                    except:
-                        pass
-                    if not foil.glob.conv:
-                        break  # Sub-step itself failed, give up on sub-stepping
-                # Restore the actual target alpha and retry
-                foil.oper.initbl = False
-                foil.oper.redowake = True
-                foil.oper.use_neural = False
-                foil.setoper(alpha=val, Re=run_r, Ma=run_m, visc=visc_flag)
-                try:
-                    foil.solve(smart_step=False)
-                except:
-                    pass
-
-        # Attempt 3: If still not converged, retry with neural seeding
-        if (
-            not foil.glob.conv
-            and visc_flag
-            and nres is not None
-            and sweep_mode in ("alpha", "cl")
-        ):
-            if sweep_mode == "cl":
-                foil.oper.alpha = float(nres["target_alphas"][i])
-            foil.oper.initbl = True
-            foil.oper.use_neural = True
-            foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
-            try:
-                foil.solve(smart_step=False)
-            except:
-                pass
-
-        foil.oper.use_neural = False
-
-        is_valid = foil.glob.conv
-        if is_valid and sweep_mode == "alpha" and abs(foil.oper.alpha - val) > 0.1:
-            is_valid = False
-        if is_valid and sweep_mode == "cl" and abs(foil.post.cl - val) > 0.01:
-            is_valid = False
-
-        if is_valid:
-            # For cleaner reporting, if drift is within tolerance, show intended value
-            print_alpha = (
-                val
-                if sweep_mode == "alpha" and abs(foil.oper.alpha - val) < 0.1
-                else foil.oper.alpha
-            )
-            print_cl = (
-                val
-                if sweep_mode == "cl" and abs(foil.post.cl - val) < 0.01
-                else foil.post.cl
-            )
-
-            display_val = 0.0 if abs(val) < 1e-4 else val
-            row = f" {display_val:6.3f} | {print_alpha:7.3f} | {print_cl:8.4f} | "
-            row += f"{foil.post.cd if visc_flag else foil.post.cdpi:8.5f} | {foil.post.cm:8.4f}"
-
-            res = {
-                "sweep_var": display_val,
-                "alpha": foil.oper.alpha,
-                "cl": foil.post.cl,
-                "cd": foil.post.cd if visc_flag else foil.post.cdpi,
-                "cm": foil.post.cm,
-                "source": "physics"
-            }
-
-            if foil.geom.xzhinge is not None:
-                row += f" | {foil.post.ch:8.4f}"
-                res["ch"] = foil.post.ch
-
-            if visc_flag:
-                ld = foil.post.cl / foil.post.cd if foil.post.cd > 0 else 0.0
-                row += f" | {ld:7.2f} | {foil.vsol.Xt[1, 1]:6.3f} | {foil.vsol.Xt[0, 1]:6.3f}"
-                res.update(
-                    {
-                        "l_d": ld,
-                        "xt_up": foil.vsol.Xt[1, 1],
-                        "xt_lo": foil.vsol.Xt[0, 1],
-                    }
-                )
-
-            print(row)
-            unordered_results[i] = res
-        else:
-            # Check for neural fallback result — print with [NN] tag
-            if foil.glob.conv and getattr(foil.post, 'is_neural_result', False):
-                display_val = 0.0 if abs(val) < 1e-4 else val
-                row = f" {display_val:6.3f} | {foil.oper.alpha:7.3f} | {foil.post.cl:8.4f} | "
-                row += f"{foil.post.cd:8.5f} | {foil.post.cm:8.4f}"
-                if visc_flag:
-                    ld = foil.post.cl / foil.post.cd if foil.post.cd > 0 else 0.0
-                    row += f" | {ld:7.2f} |  [NN] |  [NN]"
-                print(f"{Fore.YELLOW}{row}  ← Neural Estimate{Style.RESET_ALL}")
-                unordered_results[i] = {
-                    "sweep_var": display_val, "alpha": foil.oper.alpha,
-                    "cl": foil.post.cl, "cd": foil.post.cd, "cm": foil.post.cm,
-                    "l_d": ld if visc_flag else 0.0,
-                    "source": "neural"
-                }
-            else:
-                print(f"{Fore.RED} {val:6.3f} |  -- FAILED TO CONVERGE --{Style.RESET_ALL}")
-                unordered_results[i] = {
-                    "sweep_var": val, "alpha": foil.oper.alpha,
-                    "cl": 0.0, "cd": 0.0, "cm": 0.0,
-                    "l_d": 0.0, "source": "failed"
-                }
-
-        prev_conv = foil.glob.conv
-        if prev_conv and sweep_mode == "alpha":
-            last_conv_alpha = val
-
-    results = unordered_results
-    foil.param.verb = orig_verb
-    foil.param.doplot = orig_doplot
-
-    # Pass 2: Neighbor Interpolation for Failed/Neural points
-    # Replace Neural output with interpolated physical values from i-3..i+3
-    from scipy.interpolate import interp1d
-    for i, res in enumerate(results):
-        if res.get("source") in ("neural", "failed"):
-            # Find up to 3 valid physics results before and after
-            left_ok = [r for r in results[:i][::-1] if r.get("source") == "physics"][:3]
-            right_ok = [r for r in results[i+1:] if r.get("source") == "physics"][:3]
-            all_ok = sorted(left_ok + right_ok, key=lambda x: x["sweep_var"])
-
-            if len(all_ok) >= 2:
-                x_pts = np.array([r["sweep_var"] for r in all_ok])
-                kind = "cubic" if len(x_pts) >= 4 else "linear"
-                kw = dict(kind=kind, fill_value="extrapolate", bounds_error=False)
-
-                for key in ["alpha", "cl", "cd", "cm", "l_d", "xt_up", "xt_lo", "ch"]:
-                    if key in all_ok[0]:
-                        y_pts = np.array([r[key] for r in all_ok])
-                        interp_func = interp1d(x_pts, y_pts, **kw)
-                        res[key] = float(interp_func(res["sweep_var"]))
-                
-                res["source"] = "interpolated"
-
-    # Print final consolidated table
-    print("\n" + "=" * 88)
-    print("                      Final Interpolated Polar".center(88))
-    print("=" * 88)
-    
-    # Rebuild header for final print
-    header = f"{'Iter':>6} | {'Alpha':>7} | {'Cl':>8} | {'Cd':>8} | {'Cm':>8}"
-    if foil.geom.xzhinge is not None:
-        header += f" | {'Ch':>8}"
-    if visc_flag:
-        header += f" | {'L/D':>7} | {'Xt_Up':>6} | {'Xt_Lo':>6}"
-        
-    print(header)
-    print("-" * len(header))
-    
-    for res in results:
-        row = f" {res['sweep_var']:6.3f} | {res['alpha']:7.3f} | {res['cl']:8.4f} | "
-        row += f"{res['cd']:8.5f} | {res['cm']:8.4f}"
-        if foil.geom.xzhinge is not None and "ch" in res:
-            row += f" | {res['ch']:8.4f}"
-        if visc_flag:
-            row += f" | {res.get('l_d', 0.0):7.2f} | {res.get('xt_up', 0.0):6.3f} | {res.get('xt_lo', 0.0):6.3f}"
-        
-        if res.get("source") == "interpolated":
-            print(f"{Fore.GREEN}{row}  [Interpolated]{Style.RESET_ALL}")
-        elif res.get("source") == "neural":
-            print(f"{Fore.YELLOW}{row}  [Neural]{Style.RESET_ALL}")
-        elif res.get("source") == "failed":
-            print(f"{Fore.RED} {res['sweep_var']:6.3f} |  -- FAILED TO CONVERGE --{Style.RESET_ALL}")
-        else:
-            print(row)
-
-    return results
-
-    """
-    Executes a multi-point aerodynamic sweep.
     Maintains Boundary Layer state memory between contiguous points to vastly
     accelerate Newton-Raphson convergence and navigate complex stall regimes.
     """
@@ -1107,7 +764,6 @@ def run_sweep(
                 "cl": foil.post.cl,
                 "cd": foil.post.cd if visc_flag else foil.post.cdpi,
                 "cm": foil.post.cm,
-                "source": "physics"
             }
 
             if foil.geom.xzhinge is not None:
@@ -1141,15 +797,9 @@ def run_sweep(
                     "sweep_var": display_val, "alpha": foil.oper.alpha,
                     "cl": foil.post.cl, "cd": foil.post.cd, "cm": foil.post.cm,
                     "l_d": ld if visc_flag else 0.0,
-                    "source": "neural"
                 })
             else:
                 print(f"{Fore.RED} {val:6.3f} |  -- FAILED TO CONVERGE --{Style.RESET_ALL}")
-                results.append({
-                    "sweep_var": val, "alpha": foil.oper.alpha,
-                    "cl": 0.0, "cd": 0.0, "cm": 0.0,
-                    "l_d": 0.0, "source": "failed"
-                })
 
 
         prev_conv = foil.glob.conv
@@ -1158,6 +808,304 @@ def run_sweep(
     foil.param.doplot = orig_doplot
     return results
 
+
+# def run_sweep(
+    # foil: SwiftFoil,
+    # sweep_mode: str,
+    # sweep_vals: np.ndarray,
+    # base_args: argparse.Namespace,
+    # visc_flag: bool,
+# ) -> List[dict]:
+    # """
+    # Executes a multi-point aerodynamic sweep.
+    # Maintains Boundary Layer state memory between contiguous points to vastly
+    # accelerate Newton-Raphson convergence and navigate complex stall regimes.
+    # """
+    # results = []
+    # base_alpha = base_args.alpha if base_args.alpha is not None else 0.0
+    # base_cl = base_args.cl
+    # base_re = base_args.re if base_args.re > 0 else 1e5
+    # base_ma = base_args.mach
+
+    # # Matrix Table Header
+    # header = f"{'Iter':>6} | {'Alpha':>7} | {'Cl':>8} | {'Cd':>8} | {'Cm':>8}"
+    # if foil.geom.xzhinge is not None:
+        # header += f" | {'Ch':>8}"
+    # if visc_flag:
+        # header += f" | {'L/D':>7} | {'Xt_Up':>6} | {'Xt_Lo':>6}"
+
+    # print(header)
+    # print("-" * len(header))
+
+    # # Temporarily silence verbose inner-solver logs to keep the sweep table clean
+    # orig_verb, orig_doplot = foil.param.verb, foil.param.doplot
+    # foil.param.verb = 0
+    # foil.param.doplot = False
+
+    # # --------------------------------------------------------------------------
+    # # VECTORIZED SWEEP PRE-SEEDING (NEW Optimization)
+    # # --------------------------------------------------------------------------
+    # # Pre-compute the entire polar using the Neural Engine in one forward pass.
+    # # This provides high-fidelity starting guesses for EVERY point in the sweep.
+    # nres = None
+    # if visc_flag and (sweep_mode == "alpha" or sweep_mode == "cl"):
+        # from .neural_init import run_neural_inference
+
+        # try:
+            # target_alphas = sweep_vals
+            # if sweep_mode == "cl":
+                # # For Cl sweeps, we must first map target Cl -> Alpha using a dense Neural Polar
+                # ref_alphas = np.linspace(-8, 22, 61)
+                # ref_res = run_neural_inference(
+                    # ref_alphas,
+                    # base_args.re,
+                    # base_args.ncrit,
+                    # base_args.xtr[0],
+                    # base_args.xtr[1],
+                    # foil.foil.x[0, :],
+                    # foil.foil.x[1, :],
+                    # force_fallback=True,
+                # )
+                # from scipy.interpolate import interp1d
+
+                # # Sort for interpolation safety
+                # sort_idx = np.argsort(ref_res["CL"])
+                # cl_to_alpha = interp1d(
+                    # ref_res["CL"][sort_idx],
+                    # ref_alphas[sort_idx],
+                    # kind="linear",
+                    # fill_value="extrapolate",
+                # )
+                # target_alphas = cl_to_alpha(sweep_vals)
+
+            # nres = run_neural_inference(
+                # target_alphas,
+                # base_args.re,
+                # base_args.ncrit,
+                # base_args.xtr[0],
+                # base_args.xtr[1],
+                # foil.foil.x[0, :],
+                # foil.foil.x[1, :],
+                # force_fallback=True,
+            # )
+            # nres["target_alphas"] = target_alphas
+        # except:
+            # nres = None
+
+    # prev_conv = False
+    # state_history = []  # Will store (sweep_val, U_matrix, turb_array) for extrapolation
+
+    # for i, val in enumerate(sweep_vals):
+        # # IBL MEMORY: Only initialize a blank boundary layer on the very first step
+        # # OR if the previous step failed to converge (to prevent continuing from garbage states).
+        # foil.oper.initbl = (i == 0) or (not prev_conv)
+        # foil.oper.redowake = not foil.oper.initbl
+
+        # run_a, run_c, run_r, run_m = base_alpha, base_cl, base_re, base_ma
+        # if sweep_mode == "alpha":
+            # run_a, run_c = val, None
+        # elif sweep_mode == "cl":
+            # run_a, run_c = 0.0, val
+        # elif sweep_mode == "re":
+            # run_r = val
+        # elif sweep_mode == "mach":
+            # run_m = val
+
+        # # STAGNATION SINGULARITY PREVENTION:
+        # # A perfectly symmetric airfoil at precisely 0.0 Alpha causes a
+        # # division-by-zero math crash. We offset it by 0.001 degrees.
+        # if run_a == 0.0 and run_c is None:
+            # run_a = 0.001
+        # if run_c == 0.0 and run_a is None:
+            # run_c = 0.0001
+
+        # if run_c is not None:
+            # foil.setoper(cl=run_c, Re=run_r, Ma=run_m, visc=visc_flag)
+        # else:
+            # foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
+
+        # # ======================================================================
+        # # SWEEP STATE EXTRAPOLATOR (Secant Predictor)
+        # # Predicts the exact BL state by extending the trend of the last 2 points
+        # # ======================================================================
+        # if visc_flag and prev_conv and len(state_history) >= 2 and (sweep_mode == "alpha" or sweep_mode == "cl"):
+            # v0, U0, turb0 = state_history[-2]
+            # v1, U1, turb1 = state_history[-1]
+            
+            # # Ensure points are safely spaced to extrapolate
+            # if abs(v1 - v0) > 1e-4:
+                # extrap_factor = (val - v1) / (v1 - v0)
+                # # Limit extreme extrapolation near stall cliffs
+                # extrap_factor = max(-0.5, min(1.5, extrap_factor))
+                
+                # U_guess = U1 + (U1 - U0) * extrap_factor
+                
+                # # Apply BL state (Theta, Delta*, Ct). Don't extrapolate Ue.
+                # foil.glob.U[0:3, :] = U_guess[0:3, :]
+                
+                # # Hard physical guardrails
+                # foil.glob.U[0, :] = np.maximum(foil.glob.U[0, :], 1e-8)
+                # foil.glob.U[1, :] = np.maximum(foil.glob.U[1, :], 1.05 * foil.glob.U[0, :])
+                # foil.glob.U[2, :] = np.maximum(foil.glob.U[2, :], 1e-5)
+                
+                # foil.vsol.turb = turb1.copy()
+
+# # First Attempt: Fast direct solve using previous/extrapolated BL memory
+        # try:
+            # foil.solve(smart_step=False)
+        # except:
+            # pass
+
+        # # ======================================================================
+        # # FALSE ROOT GUARD: Detect Premature Thwaites Stall
+        # # If Thwaites converged to a massive separation bubble, but the Neural 
+        # # Engine knows the flow should be attached, reject the stalled root!
+        # # ======================================================================
+        # if foil.glob.conv and visc_flag and nres is not None and sweep_mode == "alpha":
+            # neural_cl = float(nres["CL"][i])
+            # # If our solver is more than 0.12 Cl below the Neural prediction, it fell into a False Root
+            # if (neural_cl - foil.post.cl) > 0.12:
+                # foil.glob.conv = False  # Force rejection to trigger the Neural Nudge below
+
+        # # NEW: Neural Nudge (Tier 2 Fast-Retry for Sweeps)
+        # if (
+            # not foil.glob.conv
+            # and visc_flag
+            # and nres is not None
+            # and (sweep_mode == "alpha" or sweep_mode == "cl")
+        # ):
+            # from .neural_init import apply_neural_overlay
+
+            # try:
+                # if sweep_mode == "cl":
+                    # foil.oper.alpha = float(nres["target_alphas"][i])
+
+                # apply_neural_overlay(foil, res=nres, batch_idx=i)
+                # foil.solve(smart_step=False)
+            # except:
+                # pass
+        # # # First Attempt: Fast direct solve using previous/extrapolated BL memory
+        # # try:
+            # # foil.solve(smart_step=False)
+        # # except:
+            # # pass
+
+        # # # ======================================================================
+        # # # FALSE ROOT GUARD: Detect Premature Thwaites Stall
+        # # # If Thwaites converged to a massive separation bubble, but the Neural 
+        # # # Engine knows the flow should be attached, reject the stalled root!
+        # # # ======================================================================
+        # # if foil.glob.conv and visc_flag and nres is not None and sweep_mode == "alpha":
+            # # neural_cl = nres["CL"][i]
+            # # # If our solver is more than 0.15 Cl below the Neural prediction, it fell into a False Root
+            # # if (neural_cl - foil.post.cl) > 0.15:
+                # # foil.glob.conv = False  # Force rejection to trigger the Neural Nudge below
+
+        # # # NEW: Neural Nudge (Tier 2 Fast-Retry for Sweeps)
+        # # if (
+            # # not foil.glob.conv
+            # # and visc_flag
+            # # and nres is not None
+            # # and (sweep_mode == "alpha" or sweep_mode == "cl")
+        # # ):
+            # # from .neural_init import apply_neural_overlay
+
+            # # try:
+                # # # If Cl-targeting, use the neural-predicted alpha as the starting guess
+                # # if sweep_mode == "cl":
+                    # # foil.oper.alpha = float(nres["target_alphas"][i])
+
+                # # apply_neural_overlay(foil, res=nres, batch_idx=i)
+                # # foil.solve(smart_step=False)
+            # # except:
+                # # pass
+
+        # # Second Attempt: If stall broke the matrix, trigger the Smart Stepper
+        # if not foil.glob.conv and visc_flag:
+            # try:
+                # foil.solve(smart_step=True)
+            # except:
+                # pass
+
+        # is_valid = foil.glob.conv
+        # if is_valid and sweep_mode == "alpha" and abs(foil.oper.alpha - val) > 0.1:
+            # is_valid = False
+        # if is_valid and sweep_mode == "cl" and abs(foil.post.cl - val) > 0.01:
+            # is_valid = False
+
+        # if is_valid:
+            # # For cleaner reporting, if drift is within tolerance, show intended value
+            # print_alpha = (
+                # val
+                # if sweep_mode == "alpha" and abs(foil.oper.alpha - val) < 0.1
+                # else foil.oper.alpha
+            # )
+            # print_cl = (
+                # val
+                # if sweep_mode == "cl" and abs(foil.post.cl - val) < 0.01
+                # else foil.post.cl
+            # )
+
+            # display_val = 0.0 if abs(val) < 1e-4 else val
+            # row = f" {display_val:6.3f} | {print_alpha:7.3f} | {print_cl:8.4f} | "
+            # row += f"{foil.post.cd if visc_flag else foil.post.cdpi:8.5f} | {foil.post.cm:8.4f}"
+
+            # res = {
+                # "sweep_var": display_val,
+                # "alpha": foil.oper.alpha,
+                # "cl": foil.post.cl,
+                # "cd": foil.post.cd if visc_flag else foil.post.cdpi,
+                # "cm": foil.post.cm,
+            # }
+
+            # if foil.geom.xzhinge is not None:
+                # row += f" | {foil.post.ch:8.4f}"
+                # res["ch"] = foil.post.ch
+
+            # if visc_flag:
+                # ld = foil.post.cl / foil.post.cd if foil.post.cd > 0 else 0.0
+                # row += f" | {ld:7.2f} | {foil.vsol.Xt[1, 1]:6.3f} | {foil.vsol.Xt[0, 1]:6.3f}"
+                # res.update(
+                    # {
+                        # "l_d": ld,
+                        # "xt_up": foil.vsol.Xt[1, 1],
+                        # "xt_lo": foil.vsol.Xt[0, 1],
+                    # }
+                # )
+
+            # print(row)
+            # results.append(res)
+            
+            # # Save state for the next extrapolation
+            # state_history.append((val, foil.glob.U.copy(), foil.vsol.turb.copy()))
+            # if len(state_history) > 3:
+                # state_history.pop(0)  # Keep memory footprint small
+        # else:
+            # # Check for neural fallback result — print with [NN] tag
+            # if foil.glob.conv and getattr(foil.post, 'is_neural_result', False):
+                # display_val = 0.0 if abs(val) < 1e-4 else val
+                # row = f" {display_val:6.3f} | {foil.oper.alpha:7.3f} | {foil.post.cl:8.4f} | "
+                # row += f"{foil.post.cd:8.5f} | {foil.post.cm:8.4f}"
+                # if visc_flag:
+                    # ld = foil.post.cl / foil.post.cd if foil.post.cd > 0 else 0.0
+                    # row += f" | {ld:7.2f} |  [NN] |  [NN]"
+                # print(f"{Fore.YELLOW}{row}  ← Neural Estimate{Style.RESET_ALL}")
+                # results.append({
+                    # "sweep_var": display_val, "alpha": foil.oper.alpha,
+                    # "cl": foil.post.cl, "cd": foil.post.cd, "cm": foil.post.cm,
+                    # "l_d": ld if visc_flag else 0.0,
+                # })
+            # else:
+                # try:
+                    # print(f"{Fore.RED} {val:6.3f} |  -- FAILED TO CONVERGE --{Style.RESET_ALL}")
+                # except Exception:
+                    # print(f" {val:6.3f} |  -- FAILED TO CONVERGE --")
+
+        # prev_conv = foil.glob.conv
+
+    # foil.param.verb = orig_verb
+    # foil.param.doplot = orig_doplot
+    # return results
 
 def run_parallel_sweep(
     foil_kwargs: dict,
@@ -1232,22 +1180,51 @@ def run_parallel_sweep(
         except:
             nres = None
 
-    chunks = np.array_split(sweep_vals, cores)
+    # Center-Outward Branching Strategy
+    # To maintain contiguous boundary layer memory, we split the sweep into
+    # continuous sequences marching away from zero.
+    zero_idx = np.argmin(np.abs(sweep_vals))
+    
+    pos_branch = sweep_vals[zero_idx:]
+    neg_branch = sweep_vals[:zero_idx][::-1]
+    
+    # Distribute pos_branch into chunks (maintaining outward order)
+    pos_chunks = [pos_branch] if len(pos_branch) > 0 else []
+    neg_chunks = [neg_branch] if len(neg_branch) > 0 else []
+    
+    # If we have many cores, we can subdivide further, but for BL continuity
+    # it's best to stick to 2 threads (Pos/Neg) unless the sweep is huge.
+    if cores > 2:
+        if len(pos_branch) > 10:
+            pos_chunks = np.array_split(pos_branch, max(1, cores // 2))
+        if len(neg_branch) > 10:
+            neg_chunks = np.array_split(neg_branch, max(1, cores // 2))
 
-    # Split nres into chunks as well
+    chunks = pos_chunks + neg_chunks
+
+    # Align nres dictionary with the new chunked and reordered sweep_vals
     nres_chunks = []
     if nres is not None:
-        idx = 0
         for chunk in chunks:
             chunk_len = len(chunk)
             if chunk_len == 0:
                 nres_chunks.append(None)
                 continue
-
-            # Slice each array in the dictionary
-            chunk_dict = {key: val[idx : idx + chunk_len] for key, val in nres.items()}
+            
+            # Find the indices of this chunk's values in the original target_alphas
+            # target_alphas in nres might have duplicates if pos and neg both include 0
+            # We'll just match by closest value
+            chunk_dict = {key: [] for key in nres.keys()}
+            for val in chunk:
+                # Find closest index in target_alphas
+                idx = np.argmin(np.abs(nres["target_alphas"] - val))
+                for key in nres.keys():
+                    chunk_dict[key].append(nres[key][idx])
+            
+            for key in chunk_dict.keys():
+                chunk_dict[key] = np.array(chunk_dict[key])
+                
             nres_chunks.append(chunk_dict)
-            idx += chunk_len
     else:
         nres_chunks = [None] * len(chunks)
 
@@ -1267,7 +1244,7 @@ def run_parallel_sweep(
             )
             chunk_idx += 1
 
-    header = f"{'Parallel Execution':>18} | {'Using ' + str(cores) + ' Cores':>15}"
+    header = f"{'Parallel Execution':>18} | {'Using ' + str(len(pool_args)) + ' Cores':>15}"
     print(header)
     print("-" * len(header))
 
@@ -1292,31 +1269,6 @@ def run_parallel_sweep(
 
     # Sort results by the sweep variable to maintain order
     results.sort(key=lambda x: x["sweep_var"])
-
-    # Pass 2: Neighbor Interpolation for Failed/Neural points
-    # Replace Neural output with interpolated physical values from i-3..i+3
-    from scipy.interpolate import interp1d
-    for i, res in enumerate(results):
-        if res.get("source") in ("neural", "failed"):
-            # Find up to 3 valid physics results before and after
-            left_ok = [r for r in results[:i][::-1] if r.get("source") == "physics"][:3]
-            right_ok = [r for r in results[i+1:] if r.get("source") == "physics"][:3]
-            all_ok = sorted(left_ok + right_ok, key=lambda x: x["sweep_var"])
-
-            if len(all_ok) >= 2:
-                x_pts = np.array([r["sweep_var"] for r in all_ok])
-                kind = "cubic" if len(x_pts) >= 4 else "linear"
-                kw = dict(kind=kind, fill_value="extrapolate", bounds_error=False)
-
-                for key in ["alpha", "cl", "cd", "cm", "l_d", "xt_up", "xt_lo", "ch"]:
-                    if key in all_ok[0]:
-                        y_pts = np.array([r[key] for r in all_ok])
-                        interp_func = interp1d(x_pts, y_pts, **kw)
-                        res[key] = float(interp_func(res["sweep_var"]))
-                
-                res["source"] = "interpolated"
-                print_info(f"Replaced neural/failed result at {res['sweep_var']} with interpolation from neighbors.")
-
     return results
 
 

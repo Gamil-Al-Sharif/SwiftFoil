@@ -218,7 +218,7 @@ def apply_neural_overlay(M, thwaites_success=True, res=None, batch_idx=0):
         )
         for idx, sf_i in enumerate(Is):
             th_nn, H_nn = max(thi[idx], 1e-8), max(Hi[idx], 1.05)
-            if M.glob.U is not None and M.glob.U.shape[1] > sf_i and M.glob.U[0, sf_i] > 1e-8:
+            if thwaites_success and M.glob.U[0, sf_i] > 1e-8:
                 th_t, H_t = M.glob.U[0, sf_i], M.glob.U[1, sf_i] / M.glob.U[0, sf_i]
                 w = np.clip((H_t - 2.4) / 0.6, 0, 1) if xs[idx] > 0.05 else 0.0
                 M.glob.U[0, sf_i], M.glob.U[1, sf_i] = (

@@ -78,9 +78,13 @@ def _get_Hss_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: float
     """Calculates Hss = density shape parameter and its Jacobian."""
     M2, M2_U = _get_Mach2_njit(U, Minf, KTl, Vinf, H0, gam)
     Hk, Hk_U = _get_Hk_njit(U, Minf, KTl, Vinf, H0, gam)
-    
-    num = 0.064 / (Hk - 0.8) + 0.251
-    num_U = -0.064 / (Hk - 0.8)**2 * Hk_U
+
+    # Issue 5 fix: Guard against singularity at Hk = 0.8.
+    # Without this, high-Mach laminar cases (Hk -> 0.8 via compressibility
+    # correction) cause num -> +inf and a Jacobian blow-up that crashes Newton.
+    Hk_hss = max(Hk, 0.82)  # keep denominator >= 0.02
+    num = 0.064 / (Hk_hss - 0.8) + 0.251
+    num_U = -0.064 / (Hk_hss - 0.8)**2 * Hk_U if Hk >= 0.82 else np.zeros(4)
     
     Hss = M2 * num
     Hss_U = M2_U * num + M2 * num_U
@@ -449,12 +453,14 @@ def _get_upw_njit(U1: np.ndarray, U2: np.ndarray, Minf: float, KTl: float, Vinf:
 
 @njit(cache=True)
 def _upwind_njit(upw: float, upw_U: np.ndarray, f1: float, f1_U1: np.ndarray, f2: float, f2_U2: np.ndarray) -> Tuple[float, np.ndarray]:
-    """Calculates an upwind average (and derivatives) of two scalars."""
+    """Calculates an upwind average (and derivatives) of two scalars.
+    Issue 6 fix: Vectorized array operations instead of explicit for-loop to
+    eliminate loop-overhead that compounds across ~15 calls per station."""
     f = (1.0 - upw) * f1 + upw * f2
-    f_U = np.zeros(8)
-    for i in range(4):
-        f_U[i]   = (-upw_U[i]) * f1 + upw_U[i] * f2 + (1.0 - upw) * f1_U1[i]
-        f_U[i+4] = (-upw_U[i+4]) * f1 + upw_U[i+4] * f2 + upw * f2_U2[i]
+    f_U = np.empty(8)
+    # Vectorized: no per-element Python dispatch
+    f_U[:4] = (-upw_U[:4]) * f1 + upw_U[:4] * f2 + (1.0 - upw) * f1_U1
+    f_U[4:] = (-upw_U[4:]) * f1 + upw_U[4:] * f2 + upw * f2_U2
     return f, f_U
 
 @njit(cache=True)

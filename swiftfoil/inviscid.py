@@ -350,26 +350,125 @@ def _build_ue_m_matrices_njit(foil_x: np.ndarray, wake_x: np.ndarray, wake_t: np
                     
     return B, Csig
 
+# @njit(cache=True)
+# def _build_wake_march_njit(foil_x: np.ndarray, gam: np.ndarray, Vinf: float, alpha: float, tcp: float, tdp: float, sv: np.ndarray, xyte: np.ndarray, t_vec: np.ndarray, chord: float, Nw: int) -> Tuple[np.ndarray, np.ndarray]:
+    # xyw = np.zeros((2, Nw))
+    # tw = np.zeros((2, Nw))
+    # xyw[:, 0] = xyte + 1e-5 * t_vec * chord
+    # for i in range(Nw - 1):
+        # v1, _ = _inviscid_velocity_njit(foil_x, gam, Vinf, alpha, xyw[:, i], False, tcp, tdp)
+        # norm_v1 = np.sqrt(v1[0]**2 + v1[1]**2)
+        # v1 = v1 / norm_v1
+        # tw[:, i] = v1
+        
+        # xyw[:, i+1] = xyw[:, i] + (sv[i+1] - sv[i]) * v1
+        
+        # v2, _ = _inviscid_velocity_njit(foil_x, gam, Vinf, alpha, xyw[:, i+1], False, tcp, tdp)
+        # norm_v2 = np.sqrt(v2[0]**2 + v2[1]**2)
+        # v2 = v2 / norm_v2
+        # tw[:, i+1] = v2
+        
+        # xyw[:, i+1] = xyw[:, i] + (sv[i+1] - sv[i]) * 0.5 * (v1 + v2)
+    # return xyw, tw
+
+
+
+
+
 @njit(cache=True)
 def _build_wake_march_njit(foil_x: np.ndarray, gam: np.ndarray, Vinf: float, alpha: float, tcp: float, tdp: float, sv: np.ndarray, xyte: np.ndarray, t_vec: np.ndarray, chord: float, Nw: int) -> Tuple[np.ndarray, np.ndarray]:
     xyw = np.zeros((2, Nw))
     tw = np.zeros((2, Nw))
     xyw[:, 0] = xyte + 1e-5 * t_vec * chord
+    
+    alpha_rad = alpha * np.pi / 180.0
+    fs_vec = np.array([np.cos(alpha_rad), np.sin(alpha_rad)])
+
     for i in range(Nw - 1):
         v1, _ = _inviscid_velocity_njit(foil_x, gam, Vinf, alpha, xyw[:, i], False, tcp, tdp)
         norm_v1 = np.sqrt(v1[0]**2 + v1[1]**2)
         v1 = v1 / norm_v1
-        tw[:, i] = v1
         
+        # --- RFOIL WAKE STABILIZATION ---
+        blend = (i / Nw)**4
+        v1[0] = (1.0 - blend) * v1[0] + blend * fs_vec[0]
+        v1[1] = (1.0 - blend) * v1[1] + blend * fs_vec[1]
+        n_v1 = np.sqrt(v1[0]**2 + v1[1]**2)
+        v1[0] /= n_v1
+        v1[1] /= n_v1
+        
+        tw[:, i] = v1
         xyw[:, i+1] = xyw[:, i] + (sv[i+1] - sv[i]) * v1
         
         v2, _ = _inviscid_velocity_njit(foil_x, gam, Vinf, alpha, xyw[:, i+1], False, tcp, tdp)
         norm_v2 = np.sqrt(v2[0]**2 + v2[1]**2)
         v2 = v2 / norm_v2
-        tw[:, i+1] = v2
         
+        blend2 = ((i+1) / Nw)**4
+        v2[0] = (1.0 - blend2) * v2[0] + blend2 * fs_vec[0]
+        v2[1] = (1.0 - blend2) * v2[1] + blend2 * fs_vec[1]
+        n_v2 = np.sqrt(v2[0]**2 + v2[1]**2)
+        v2[0] /= n_v2
+        v2[1] /= n_v2
+        
+        tw[:, i+1] = v2
         xyw[:, i+1] = xyw[:, i] + (sv[i+1] - sv[i]) * 0.5 * (v1 + v2)
+        
     return xyw, tw
+
+# @njit(cache=True)
+# def _build_wake_march_njit(foil_x: np.ndarray, gam: np.ndarray, Vinf: float, alpha: float, tcp: float, tdp: float, sv: np.ndarray, xyte: np.ndarray, t_vec: np.ndarray, chord: float, Nw: int) -> Tuple[np.ndarray, np.ndarray]:
+    # xyw = np.zeros((2, Nw))
+    # tw = np.zeros((2, Nw))
+    # xyw[:, 0] = xyte + 1e-5 * t_vec * chord
+    
+    # alpha_rad = alpha * np.pi / 180.0
+    # fs_vec = np.array([np.cos(alpha_rad), np.sin(alpha_rad)])
+
+    # # Precompute maximum wake length to normalize the physical blending
+    # sv_max = sv[Nw - 1]
+    # if sv_max < 1e-8:
+        # sv_max = 1.0
+
+    # for i in range(Nw - 1):
+        # v1, _ = _inviscid_velocity_njit(foil_x, gam, Vinf, alpha, xyw[:, i], False, tcp, tdp)
+        
+        # # Normalize BEFORE blending to prevent magnitude distortion
+        # n_v1_orig = np.sqrt(v1[0]**2 + v1[1]**2) + 1e-14
+        # v1[0] /= n_v1_orig
+        # v1[1] /= n_v1_orig
+        
+        # # --- RFOIL WAKE STABILIZATION (Physical Distance Blending) ---
+        # blend1 = (sv[i] / sv_max)**2
+        # v1[0] = (1.0 - blend1) * v1[0] + blend1 * fs_vec[0]
+        # v1[1] = (1.0 - blend1) * v1[1] + blend1 * fs_vec[1]
+        
+        # n_v1 = np.sqrt(v1[0]**2 + v1[1]**2) + 1e-14
+        # v1[0] /= n_v1
+        # v1[1] /= n_v1
+        
+        # tw[:, i] = v1
+        # xyw[:, i+1] = xyw[:, i] + (sv[i+1] - sv[i]) * v1
+        
+        # v2, _ = _inviscid_velocity_njit(foil_x, gam, Vinf, alpha, xyw[:, i+1], False, tcp, tdp)
+        
+        # n_v2_orig = np.sqrt(v2[0]**2 + v2[1]**2) + 1e-14
+        # v2[0] /= n_v2_orig
+        # v2[1] /= n_v2_orig
+        
+        # blend2 = (sv[i+1] / sv_max)**2
+        # v2[0] = (1.0 - blend2) * v2[0] + blend2 * fs_vec[0]
+        # v2[1] = (1.0 - blend2) * v2[1] + blend2 * fs_vec[1]
+        
+        # n_v2 = np.sqrt(v2[0]**2 + v2[1]**2) + 1e-14
+        # v2[0] /= n_v2
+        # v2[1] /= n_v2
+        
+        # tw[:, i+1] = v2
+        # xyw[:, i+1] = xyw[:, i] + (sv[i+1] - sv[i]) * 0.5 * (v1 + v2)
+        
+    # return xyw, tw
+
 
 @njit(cache=True, parallel=True)
 def _build_wake_vels_njit(foil_x: np.ndarray, gam: np.ndarray, gamref_0: np.ndarray, gamref_90: np.ndarray, Vinf: float, alpha: float, tcp: float, tdp: float, xyw: np.ndarray, tw: np.ndarray, Nw: int) -> Tuple[np.ndarray, np.ndarray]:
