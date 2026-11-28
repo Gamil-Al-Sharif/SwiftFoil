@@ -212,7 +212,7 @@ def write_polar_csv(filepath: str, foil_name: str, results: List[dict]) -> None:
             headers = list(results[0].keys())
             writer.writerow(headers)
             for r in results:
-                writer.writerow([r[h] for h in headers])
+                writer.writerow([r.get(h, "") for h in headers])
         print_success(f"Polar generated successfully: {os.path.abspath(filepath)}")
     except Exception as e:
         print_error(f"Failed to write polar file: {e}")
@@ -326,35 +326,34 @@ PROFESSIONAL USAGE EXAMPLES:
     # ---------------------------------------------------------
     # AUTOMATED SWEEPS
     # ---------------------------------------------------------
-    sweep_group = parser.add_argument_group("📈 Parametric Sweeps (Choose One)")
-    sweep_mode = sweep_group.add_mutually_exclusive_group()
-    sweep_mode.add_argument(
+    sweep_group = parser.add_argument_group("📈 Parametric Sweeps (Combine Any for Multi-Dimensional Grids)")
+    sweep_group.add_argument(
         "--aseq",
         nargs=3,
         metavar=("START", "END", "STEP"),
         type=float,
         help="Execute an Alpha Sweep (Angle of Attack).",
     )
-    sweep_mode.add_argument(
+    sweep_group.add_argument(
         "--cseq",
         nargs=3,
         metavar=("START", "END", "STEP"),
         type=float,
         help="Execute a Cl Sweep (Target Lift Coefficient).",
     )
-    sweep_mode.add_argument(
+    sweep_group.add_argument(
         "--mseq",
         nargs=3,
         metavar=("START", "END", "STEP"),
         type=float,
         help="Execute a Mach Number Compressibility Sweep.",
     )
-    sweep_mode.add_argument(
+    sweep_group.add_argument(
         "--rseq",
         nargs=3,
         metavar=("START", "END", "STEP"),
         type=float,
-        help="Execute a Reynolds Number Sweep (Logarithmic or Linear).",
+        help="Execute a Reynolds Number Sweep.",
     )
 
     # ---------------------------------------------------------
@@ -386,6 +385,18 @@ PROFESSIONAL USAGE EXAMPLES:
         type=float,
         default=9.0,
         help="Freestream Turbulence parameter (e^N method). Typical: 9.0 (Clean wind tunnel), 4.0 (Dirty air).",
+    )
+    phys_group.add_argument(
+        "-Tu", "--turbulence",
+        type=float,
+        default=0.0,
+        help="Free-stream turbulence intensity (e.g. 0.05 for 5%). Overrides --ncrit dynamically using Mack's relation.",
+    )
+    phys_group.add_argument(
+        "-ks", "--roughness",
+        type=float,
+        default=0.0,
+        help="Equivalent sand-grain roughness height (e.g. 0.001) to simulate bug-strikes or manufacturing defects.",
     )
     phys_group.add_argument(
         "--xtr",
@@ -476,6 +487,193 @@ PROFESSIONAL USAGE EXAMPLES:
 # ==============================================================================
 
 
+def _sweep_header(has_flap: bool, visc_flag: bool, multi: bool = False) -> str:
+    """Build aligned table header for single-axis and multi-dimensional sweeps."""
+    if multi:
+        header = f" {'Re':>9} | {'Mach':>5} | {'Alpha':>7} | {'Cl':>8} | {'Cd':>8} | {'Cm':>8}"
+    else:
+        header = f"{'Iter':>6} | {'Alpha':>7} | {'Cl':>8} | {'Cd':>8} | {'Cm':>8}"
+    if has_flap:
+        header += f" | {'Ch':>8}"
+    if visc_flag:
+        header += f" | {'L/D':>7} | {'Xt_Up':>6} | {'Xt_Lo':>6}"
+    header += f" | {'Solver':>8}"
+    return header
+
+
+def _format_sweep_row(r: dict, has_flap: bool, visc_flag: bool, multi: bool = False) -> str:
+    """Format one sweep result row with always-numeric columns and Solver tag."""
+    if multi:
+        row = f" {r['re']:9.2e} | {r['mach']:5.3f} | {r['alpha']:7.3f} | "
+    else:
+        row = f" {r['sweep_var']:6.3f} | {r['alpha']:7.3f} | "
+    row += f"{r['cl']:8.4f} | {r['cd']:8.5f} | {r['cm']:8.4f}"
+    if has_flap and "ch" in r:
+        row += f" | {r['ch']:8.4f}"
+    if visc_flag:
+        row += f" | {r['l_d']:7.2f} | {r['xt_up']:6.3f} | {r['xt_lo']:6.3f}"
+    row += f" | {r.get('solver', 'IBL'):>8}"
+    return row
+
+
+def _build_sweep_result(
+    foil: SwiftFoil,
+    display_val: float,
+    sweep_mode: str,
+    val: float,
+    visc_flag: bool,
+    re_val: Optional[float] = None,
+    mach_val: Optional[float] = None,
+) -> Optional[dict]:
+    """Validate convergence/adherence and build a uniform sweep result dict."""
+    is_neural = bool(getattr(foil.post, "is_neural_result", False))
+    is_valid = bool(foil.glob.conv) and (not is_neural)
+    if is_valid and sweep_mode == "alpha" and abs(foil.oper.alpha - float(val)) > 0.1:
+        is_valid = False
+    if is_valid and sweep_mode == "cl" and abs(foil.post.cl - float(val)) > 0.01:
+        is_valid = False
+
+    if not (is_valid or (foil.glob.conv and is_neural)):
+        return None
+
+    print_alpha = (
+        display_val
+        if is_valid and sweep_mode == "alpha" and abs(foil.oper.alpha - float(val)) < 0.1
+        else float(foil.oper.alpha)
+    )
+    print_cl = (
+        display_val
+        if is_valid and sweep_mode == "cl" and abs(foil.post.cl - float(val)) < 0.01
+        else float(foil.post.cl)
+    )
+    cd_val = float(foil.post.cd if visc_flag else foil.post.cdpi)
+    solver_name = getattr(
+        foil.post,
+        "solver_source",
+        "AeroMoE" if is_neural else ("IBL" if visc_flag else "Inviscid"),
+    )
+
+    if re_val is not None and mach_val is not None:
+        res = {
+            "re": float(re_val),
+            "mach": float(mach_val),
+            "alpha": float(print_alpha),
+            "cl": float(print_cl),
+            "cd": cd_val,
+            "cm": float(foil.post.cm),
+        }
+    else:
+        res = {
+            "sweep_var": float(display_val),
+            "alpha": float(print_alpha),
+            "cl": float(print_cl),
+            "cd": cd_val,
+            "cm": float(foil.post.cm),
+        }
+
+    if foil.geom.xzhinge is not None:
+        res["ch"] = float(getattr(foil.post, "ch", 0.0))
+
+    if visc_flag:
+        ld = print_cl / cd_val if cd_val > 0 else 0.0
+        xt_up = float(getattr(foil.post, "xtr_upper", foil.vsol.Xt[1, 1])) if is_neural else float(foil.vsol.Xt[1, 1])
+        xt_lo = float(getattr(foil.post, "xtr_lower", foil.vsol.Xt[0, 1])) if is_neural else float(foil.vsol.Xt[0, 1])
+        res.update({"l_d": float(ld), "xt_up": xt_up, "xt_lo": xt_lo})
+
+    res["solver"] = solver_name
+    return res
+
+
+def _preseed_neural_polar(
+    foil: SwiftFoil,
+    vals: np.ndarray,
+    mode: str,
+    re_val: float,
+    mach_val: float,
+    args: argparse.Namespace,
+) -> Optional[dict]:
+    """Batch-evaluate AeroMoE_Net across sweep targets, mapping Cl -> lowest-drag alpha."""
+    if mode not in ("alpha", "cl"):
+        return None
+    from .core import compute_effective_ncrit
+    from .neural_init import run_neural_inference
+
+    eff_ncrit = compute_effective_ncrit(
+        args.ncrit,
+        getattr(args, "turbulence", 0.0),
+        getattr(args, "roughness", 0.0),
+    )
+
+    try:
+        target_alphas = np.asarray(vals, dtype=float)
+        if mode == "cl":
+            ref_alphas = np.linspace(-18.0, 22.0, 81)
+            ref_res = run_neural_inference(
+                ref_alphas,
+                float(re_val),
+                float(mach_val),
+                eff_ncrit,
+                args.xtr[0],
+                args.xtr[1],
+                foil.foil.x[0, :],
+                foil.foil.x[1, :],
+                force_fallback=True,
+                _geo_cache=foil._neural_geo_cache,
+            )
+            ref_cls = np.asarray(ref_res["CL"], dtype=float)
+            ref_cds = np.asarray(ref_res["CD"], dtype=float)
+            mapped = []
+            for tcl in target_alphas:
+                diff = ref_cls - float(tcl)
+                brackets = []
+                for k in range(len(ref_alphas) - 1):
+                    if diff[k] * diff[k + 1] <= 0.0:
+                        avg_cd = 0.5 * (ref_cds[k] + ref_cds[k + 1])
+                        ak = (
+                            np.interp(0.0, [diff[k], diff[k + 1]], [ref_alphas[k], ref_alphas[k + 1]])
+                            if diff[k] != diff[k + 1]
+                            else ref_alphas[k]
+                        )
+                        brackets.append((avg_cd, float(ak)))
+                if brackets:
+                    brackets.sort(key=lambda item: item[0])
+                    mapped.append(brackets[0][1])
+                else:
+                    mapped.append(float(ref_alphas[int(np.argmin(np.abs(diff)))]))
+            target_alphas = np.asarray(mapped, dtype=float)
+
+        nres = run_neural_inference(
+            target_alphas,
+            float(re_val),
+            float(mach_val),
+            eff_ncrit,
+            args.xtr[0],
+            args.xtr[1],
+            foil.foil.x[0, :],
+            foil.foil.x[1, :],
+            force_fallback=True,
+            _geo_cache=foil._neural_geo_cache,
+        )
+        nres["target_alphas"] = target_alphas
+        return nres
+    except Exception:
+        return None
+
+
+def _retry_with_neural_init(foil: SwiftFoil, mode: str, nres: Optional[dict], idx: int) -> None:
+    """Retry a failed direct solve using neural BL initialization inside solve_viscous."""
+    try:
+        if mode == "cl" and nres is not None and "target_alphas" in nres:
+            foil.oper.alpha = float(nres["target_alphas"][idx])
+        foil.oper.initbl = True
+        foil.oper.use_neural = True
+        foil.solve(smart_step=False)
+    except Exception:
+        pass
+    finally:
+        foil.oper.use_neural = False
+
+
 def _sweep_worker(
     chunk: np.ndarray,
     foil_kwargs: dict,
@@ -486,7 +684,6 @@ def _sweep_worker(
 ):
     """Worker process for parallel sweeps to avoid pickling complex Numba objects."""
     import numba
-    from .neural_init import apply_neural_overlay
 
     numba.set_num_threads(1)  # Prevent oversubscription inside workers
 
@@ -506,6 +703,8 @@ def _sweep_worker(
     foil.param.doplot = False
     foil.param.niglob = base_args.iter
     foil.param.ncrit = base_args.ncrit
+    foil.param.Tu = base_args.turbulence
+    foil.param.ks = base_args.roughness
     foil.param.xtr_upper, foil.param.xtr_lower = base_args.xtr[0], base_args.xtr[1]
 
     base_alpha = base_args.alpha if base_args.alpha is not None else 0.0
@@ -541,48 +740,21 @@ def _sweep_worker(
 
         try:
             foil.solve(smart_step=False)
-        except:
+        except Exception:
             pass
 
-        # NEW: Neural Nudge (Tier 2 Fast-Retry for Parallel Sweeps)
-        if (
-            not foil.glob.conv
-            and visc_flag
-            and nres_chunk is not None
-            and (sweep_mode == "alpha" or sweep_mode == "cl")
-        ):
-            try:
-                if sweep_mode == "cl":
-                    foil.oper.alpha = float(nres_chunk["target_alphas"][i])
-                apply_neural_overlay(foil, res=nres_chunk, batch_idx=i)
-                foil.solve(smart_step=False)
-            except:
-                pass
+        if not foil.glob.conv and visc_flag and (sweep_mode in ("alpha", "cl")):
+            _retry_with_neural_init(foil, sweep_mode, nres_chunk, i)
 
         if not foil.glob.conv and visc_flag:
             try:
                 foil.solve(smart_step=True)
-            except:
+            except Exception:
                 pass
 
-        if foil.glob.conv:
-            display_val = 0.0 if abs(val) < 1e-4 else val
-            res = {
-                "sweep_var": display_val,
-                "alpha": foil.oper.alpha,
-                "cl": foil.post.cl,
-                "cd": foil.post.cd if visc_flag else foil.post.cdpi,
-                "cm": foil.post.cm,
-            }
-            if visc_flag:
-                ld = foil.post.cl / foil.post.cd if foil.post.cd > 0 else 0.0
-                res.update(
-                    {
-                        "l_d": ld,
-                        "xt_up": foil.vsol.Xt[1, 1],
-                        "xt_lo": foil.vsol.Xt[0, 1],
-                    }
-                )
+        display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
+        res = _build_sweep_result(foil, display_val, sweep_mode, val, visc_flag)
+        if res is not None:
             results.append(res)
 
         prev_conv = foil.glob.conv
@@ -608,75 +780,19 @@ def run_sweep(
     base_re = base_args.re if base_args.re > 0 else 1e5
     base_ma = base_args.mach
 
-    # Matrix Table Header
-    header = f"{'Iter':>6} | {'Alpha':>7} | {'Cl':>8} | {'Cd':>8} | {'Cm':>8}"
-    if foil.geom.xzhinge is not None:
-        header += f" | {'Ch':>8}"
-    if visc_flag:
-        header += f" | {'L/D':>7} | {'Xt_Up':>6} | {'Xt_Lo':>6}"
-
+    has_flap = foil.geom.xzhinge is not None
+    header = _sweep_header(has_flap, visc_flag, multi=False)
     print(header)
     print("-" * len(header))
 
-    # Temporarily silence verbose inner-solver logs to keep the sweep table clean
     orig_verb, orig_doplot = foil.param.verb, foil.param.doplot
     foil.param.verb = 0
     foil.param.doplot = False
 
-    # --------------------------------------------------------------------------
-    # VECTORIZED SWEEP PRE-SEEDING (NEW Optimization)
-    # --------------------------------------------------------------------------
-    # Pre-compute the entire polar using the Neural Engine in one forward pass.
-    # This provides high-fidelity starting guesses for EVERY point in the sweep.
-    nres = None
-    if visc_flag and (sweep_mode == "alpha" or sweep_mode == "cl"):
-        from .neural_init import run_neural_inference
-
-        try:
-            target_alphas = sweep_vals
-            if sweep_mode == "cl":
-                # For Cl sweeps, we must first map target Cl -> Alpha using a dense Neural Polar
-                ref_alphas = np.linspace(-8, 22, 61)
-                ref_res = run_neural_inference(
-                    ref_alphas,
-                    base_args.re,
-                    base_args.ncrit,
-                    base_args.xtr[0],
-                    base_args.xtr[1],
-                    foil.foil.x[0, :],
-                    foil.foil.x[1, :],
-                    force_fallback=True,
-                )
-                from scipy.interpolate import interp1d
-
-                # Sort for interpolation safety
-                sort_idx = np.argsort(ref_res["CL"])
-                cl_to_alpha = interp1d(
-                    ref_res["CL"][sort_idx],
-                    ref_alphas[sort_idx],
-                    kind="linear",
-                    fill_value="extrapolate",
-                )
-                target_alphas = cl_to_alpha(sweep_vals)
-
-            nres = run_neural_inference(
-                target_alphas,
-                base_args.re,
-                base_args.ncrit,
-                base_args.xtr[0],
-                base_args.xtr[1],
-                foil.foil.x[0, :],
-                foil.foil.x[1, :],
-                force_fallback=True,
-            )
-            nres["target_alphas"] = target_alphas
-        except:
-            nres = None
+    nres = _preseed_neural_polar(foil, sweep_vals, sweep_mode, base_re, base_ma, base_args) if visc_flag else None
 
     prev_conv = False
     for i, val in enumerate(sweep_vals):
-        # IBL MEMORY: Only initialize a blank boundary layer on the very first step
-        # OR if the previous step failed to converge (to prevent continuing from garbage states).
         foil.oper.initbl = (i == 0) or (not prev_conv)
         foil.oper.redowake = not foil.oper.initbl
 
@@ -690,9 +806,6 @@ def run_sweep(
         elif sweep_mode == "mach":
             run_m = val
 
-        # STAGNATION SINGULARITY PREVENTION:
-        # A perfectly symmetric airfoil at precisely 0.0 Alpha causes a
-        # division-by-zero math crash. We offset it by 0.001 degrees.
         if run_a == 0.0 and run_c is None:
             run_a = 0.001
         if run_c == 0.0 and run_a is None:
@@ -703,104 +816,34 @@ def run_sweep(
         else:
             foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
 
-        # First Attempt: Fast direct solve using previous boundary layer memory
         try:
             foil.solve(smart_step=False)
-        except:
+        except Exception:
             pass
 
-        # NEW: Neural Nudge (Tier 2 Fast-Retry for Sweeps)
-        if (
-            not foil.glob.conv
-            and visc_flag
-            and nres is not None
-            and (sweep_mode == "alpha" or sweep_mode == "cl")
-        ):
-            from .neural_init import apply_neural_overlay
+        if not foil.glob.conv and visc_flag and (sweep_mode in ("alpha", "cl")):
+            _retry_with_neural_init(foil, sweep_mode, nres, i)
 
-            try:
-                # If Cl-targeting, use the neural-predicted alpha as the starting guess
-                if sweep_mode == "cl":
-                    foil.oper.alpha = float(nres["target_alphas"][i])
-
-                apply_neural_overlay(foil, res=nres, batch_idx=i)
-                foil.solve(smart_step=False)
-            except:
-                pass
-
-        # Second Attempt: If stall broke the matrix, trigger the Smart Stepper
         if not foil.glob.conv and visc_flag:
             try:
                 foil.solve(smart_step=True)
-            except:
+            except Exception:
                 pass
 
-        is_valid = foil.glob.conv
-        if is_valid and sweep_mode == "alpha" and abs(foil.oper.alpha - val) > 0.1:
-            is_valid = False
-        if is_valid and sweep_mode == "cl" and abs(foil.post.cl - val) > 0.01:
-            is_valid = False
-
-        if is_valid:
-            # For cleaner reporting, if drift is within tolerance, show intended value
-            print_alpha = (
-                val
-                if sweep_mode == "alpha" and abs(foil.oper.alpha - val) < 0.1
-                else foil.oper.alpha
-            )
-            print_cl = (
-                val
-                if sweep_mode == "cl" and abs(foil.post.cl - val) < 0.01
-                else foil.post.cl
-            )
-
-            display_val = 0.0 if abs(val) < 1e-4 else val
-            row = f" {display_val:6.3f} | {print_alpha:7.3f} | {print_cl:8.4f} | "
-            row += f"{foil.post.cd if visc_flag else foil.post.cdpi:8.5f} | {foil.post.cm:8.4f}"
-
-            res = {
-                "sweep_var": display_val,
-                "alpha": foil.oper.alpha,
-                "cl": foil.post.cl,
-                "cd": foil.post.cd if visc_flag else foil.post.cdpi,
-                "cm": foil.post.cm,
-            }
-
-            if foil.geom.xzhinge is not None:
-                row += f" | {foil.post.ch:8.4f}"
-                res["ch"] = foil.post.ch
-
-            if visc_flag:
-                ld = foil.post.cl / foil.post.cd if foil.post.cd > 0 else 0.0
-                row += f" | {ld:7.2f} | {foil.vsol.Xt[1, 1]:6.3f} | {foil.vsol.Xt[0, 1]:6.3f}"
-                res.update(
-                    {
-                        "l_d": ld,
-                        "xt_up": foil.vsol.Xt[1, 1],
-                        "xt_lo": foil.vsol.Xt[0, 1],
-                    }
-                )
-
-            print(row)
+        display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
+        res = _build_sweep_result(foil, display_val, sweep_mode, val, visc_flag)
+        if res is not None:
+            row = _format_sweep_row(res, has_flap, visc_flag, multi=False)
+            if res.get("solver") == "AeroMoE":
+                print(f"{Fore.YELLOW}{row}{Style.RESET_ALL}")
+            else:
+                print(row)
             results.append(res)
         else:
-            # Check for neural fallback result — print with [NN] tag
-            if foil.glob.conv and getattr(foil.post, 'is_neural_result', False):
-                display_val = 0.0 if abs(val) < 1e-4 else val
-                row = f" {display_val:6.3f} | {foil.oper.alpha:7.3f} | {foil.post.cl:8.4f} | "
-                row += f"{foil.post.cd:8.5f} | {foil.post.cm:8.4f}"
-                if visc_flag:
-                    ld = foil.post.cl / foil.post.cd if foil.post.cd > 0 else 0.0
-                    row += f" | {ld:7.2f} |  [NN] |  [NN]"
-                print(f"{Fore.YELLOW}{row}  ← Neural Estimate{Style.RESET_ALL}")
-                results.append({
-                    "sweep_var": display_val, "alpha": foil.oper.alpha,
-                    "cl": foil.post.cl, "cd": foil.post.cd, "cm": foil.post.cm,
-                    "l_d": ld if visc_flag else 0.0,
-                })
+            if sweep_mode == "cl":
+                print(f"{Fore.RED} {val:6.3f} |    ---  | {val:8.4f} | -- FAILED TO CONVERGE --{Style.RESET_ALL}")
             else:
                 print(f"{Fore.RED} {val:6.3f} |  -- FAILED TO CONVERGE --{Style.RESET_ALL}")
-
 
         prev_conv = foil.glob.conv
 
@@ -1122,63 +1165,26 @@ def run_parallel_sweep(
     # --------------------------------------------------------------------------
     nres = None
     if visc_flag and (sweep_mode == "alpha" or sweep_mode == "cl"):
-        from .neural_init import run_neural_inference
         from .core import SwiftFoil
 
-        try:
-            # Create a temporary foil to get the coordinates for inference
-            if "cst_u" in foil_kwargs:
-                temp_foil = SwiftFoil(
-                    cst_u=foil_kwargs["cst_u"],
-                    cst_l=foil_kwargs["cst_l"],
-                    npanel=foil_kwargs["npanel"],
-                )
-            elif "coords" in foil_kwargs:
-                temp_foil = SwiftFoil(
-                    coords=foil_kwargs["coords"], npanel=foil_kwargs["npanel"]
-                )
-            else:
-                temp_foil = SwiftFoil(
-                    naca=foil_kwargs["naca"], npanel=foil_kwargs["npanel"]
-                )
-
-            target_alphas = sweep_vals
-            if sweep_mode == "cl":
-                ref_alphas = np.linspace(-8, 22, 61)
-                ref_res = run_neural_inference(
-                    ref_alphas,
-                    base_args.re,
-                    base_args.ncrit,
-                    base_args.xtr[0],
-                    base_args.xtr[1],
-                    temp_foil.foil.x[0, :],
-                    temp_foil.foil.x[1, :],
-                    force_fallback=True,
-                )
-                from scipy.interpolate import interp1d
-
-                sort_idx = np.argsort(ref_res["CL"])
-                cl_to_alpha = interp1d(
-                    ref_res["CL"][sort_idx],
-                    ref_alphas[sort_idx],
-                    kind="linear",
-                    fill_value="extrapolate",
-                )
-                target_alphas = cl_to_alpha(sweep_vals)
-
-            nres = run_neural_inference(
-                target_alphas,
-                base_args.re,
-                base_args.ncrit,
-                base_args.xtr[0],
-                base_args.xtr[1],
-                temp_foil.foil.x[0, :],
-                temp_foil.foil.x[1, :],
-                force_fallback=True,
+        if "cst_u" in foil_kwargs:
+            temp_foil = SwiftFoil(
+                cst_u=foil_kwargs["cst_u"],
+                cst_l=foil_kwargs["cst_l"],
+                npanel=foil_kwargs["npanel"],
             )
-            nres["target_alphas"] = target_alphas
-        except:
-            nres = None
+        elif "coords" in foil_kwargs:
+            temp_foil = SwiftFoil(
+                coords=foil_kwargs["coords"], npanel=foil_kwargs["npanel"]
+            )
+        else:
+            temp_foil = SwiftFoil(
+                naca=foil_kwargs["naca"], npanel=foil_kwargs["npanel"]
+            )
+        re_val = base_args.re if base_args.re > 0 else 1e5
+        nres = _preseed_neural_polar(
+            temp_foil, sweep_vals, sweep_mode, re_val, base_args.mach, base_args
+        )
 
     # Center-Outward Branching Strategy
     # To maintain contiguous boundary layer memory, we split the sweep into
@@ -1272,6 +1278,200 @@ def run_parallel_sweep(
     return results
 
 
+def _format_multi_row(r: dict, has_flap: bool, visc_flag: bool) -> str:
+    return _format_sweep_row(r, has_flap, visc_flag, multi=True)
+
+
+def _run_multi_polar_pair(
+    foil: SwiftFoil,
+    mach_val: float,
+    re_val: float,
+    inner_mode: str,
+    inner_vals: np.ndarray,
+    base_args: argparse.Namespace,
+    visc_flag: bool,
+    live_print: bool = True,
+) -> List[dict]:
+    """Run an inner alpha/cl sequence for a single (Mach, Re) condition."""
+    results = []
+    nres = (
+        _preseed_neural_polar(foil, inner_vals, inner_mode, re_val, mach_val, base_args)
+        if visc_flag
+        else None
+    )
+
+    has_flap = foil.geom.xzhinge is not None
+    prev_conv = False
+    for i, val in enumerate(inner_vals):
+        foil.oper.initbl = (i == 0) or (not prev_conv)
+        foil.oper.redowake = not foil.oper.initbl
+
+        if inner_mode == "cl":
+            run_c = 0.0001 if val == 0.0 else float(val)
+            if foil.oper.initbl and nres is not None and "target_alphas" in nres and abs(float(val)) >= 0.1:
+                foil.oper.alpha = float(nres["target_alphas"][i])
+            foil.setoper(cl=run_c, Re=float(re_val), Ma=float(mach_val), visc=visc_flag)
+        else:
+            run_a = 0.001 if val == 0.0 else float(val)
+            foil.setoper(alpha=run_a, Re=float(re_val), Ma=float(mach_val), visc=visc_flag)
+
+        try:
+            foil.solve(smart_step=False)
+        except Exception:
+            pass
+
+        if not foil.glob.conv and visc_flag and nres is not None and inner_mode == "alpha":
+            _retry_with_neural_init(foil, inner_mode, nres, i)
+
+        if not foil.glob.conv and visc_flag:
+            try:
+                foil.solve(smart_step=True)
+            except Exception:
+                pass
+
+        display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
+        res = _build_sweep_result(
+            foil,
+            display_val,
+            inner_mode,
+            val,
+            visc_flag,
+            re_val=float(re_val),
+            mach_val=float(mach_val),
+        )
+        if res is not None:
+            if live_print:
+                row = _format_sweep_row(res, has_flap, visc_flag, multi=True)
+                if res.get("solver") == "AeroMoE":
+                    print(f"{Fore.YELLOW}{row}{Style.RESET_ALL}")
+                else:
+                    print(row)
+            results.append(res)
+        elif live_print:
+            if inner_mode == "cl":
+                print(f"{Fore.RED} {re_val:9.2e} | {mach_val:5.3f} |    ---  | {display_val:8.4f} | -- FAILED TO CONVERGE --{Style.RESET_ALL}")
+            else:
+                print(f"{Fore.RED} {re_val:9.2e} | {mach_val:5.3f} | {display_val:7.3f} |  -- FAILED TO CONVERGE --{Style.RESET_ALL}")
+
+        prev_conv = foil.glob.conv
+
+    return results
+
+
+def _multi_sweep_worker(
+    pairs_chunk: List[tuple],
+    foil_kwargs: dict,
+    inner_mode: str,
+    inner_vals: np.ndarray,
+    base_args: argparse.Namespace,
+    visc_flag: bool,
+) -> List[dict]:
+    import numba
+    numba.set_num_threads(1)
+
+    if "cst_u" in foil_kwargs:
+        foil = SwiftFoil(cst_u=foil_kwargs["cst_u"], cst_l=foil_kwargs["cst_l"], npanel=foil_kwargs["npanel"])
+    elif "coords" in foil_kwargs:
+        foil = SwiftFoil(coords=foil_kwargs["coords"], npanel=foil_kwargs["npanel"])
+    else:
+        foil = SwiftFoil(naca=foil_kwargs["naca"], npanel=foil_kwargs["npanel"])
+
+    if getattr(base_args, "flap", None):
+        foil.geom_flap(np.array([base_args.flap[0], 0.0]), base_args.flap[1])
+
+    foil.param.verb = 0
+    foil.param.doplot = False
+    foil.param.niglob = base_args.iter
+    foil.param.ncrit = base_args.ncrit
+    foil.param.Tu = base_args.turbulence
+    foil.param.ks = base_args.roughness
+    foil.param.xtr_upper, foil.param.xtr_lower = base_args.xtr[0], base_args.xtr[1]
+    foil.param.timeout = base_args.timeout
+
+    out = []
+    for pair_idx, mach_val, re_val in pairs_chunk:
+        pair_res = _run_multi_polar_pair(
+            foil, mach_val, re_val, inner_mode, inner_vals, base_args, visc_flag, live_print=False
+        )
+        for r in pair_res:
+            r["_order"] = pair_idx
+        out.extend(pair_res)
+    return out
+
+
+def run_multi_sweep(
+    foil: SwiftFoil,
+    foil_kwargs: dict,
+    inner_mode: str,
+    inner_vals: np.ndarray,
+    r_vals: np.ndarray,
+    m_vals: np.ndarray,
+    base_args: argparse.Namespace,
+    visc_flag: bool,
+    cores: int,
+) -> List[dict]:
+    """Execute a combined multi-dimensional sweep over Mach x Re x (Alpha or Cl)."""
+    import multiprocessing
+
+    has_flap = foil.geom.xzhinge is not None
+    header = _sweep_header(has_flap, visc_flag, multi=True)
+
+    pairs = [
+        (idx, float(m), float(r))
+        for idx, (m, r) in enumerate((m, r) for m in m_vals for r in r_vals)
+    ]
+
+    if cores > 1 and len(pairs) > 1:
+        n_workers = min(cores, len(pairs))
+        print(f"Parallel Multi-Sweep | {len(pairs)} (Mach, Re) conditions x {len(inner_vals)} points | {n_workers} Cores")
+        print(header)
+        print("-" * len(header))
+
+        if sys.platform == "win32":
+            try:
+                dummy = SwiftFoil(naca="0012", npanel=20)
+                dummy.param.niglob = 1
+                dummy.param.verb = 0
+                dummy.param.doplot = False
+                dummy.solve(smart_step=False)
+            except Exception:
+                pass
+
+        slices = [pairs[i::n_workers] for i in range(n_workers)]
+        pool_args = [
+            (sl, foil_kwargs, inner_mode, inner_vals, base_args, visc_flag)
+            for sl in slices if sl
+        ]
+        results = []
+        with multiprocessing.Pool(processes=n_workers) as pool:
+            for chunk_res in pool.starmap(_multi_sweep_worker, pool_args):
+                results.extend(chunk_res)
+        results.sort(key=lambda r: (r.pop("_order", 0), r["alpha"] if inner_mode == "alpha" else r["cl"]))
+        for r in results:
+            row = _format_sweep_row(r, has_flap, visc_flag, multi=True)
+            if r.get("solver") == "AeroMoE":
+                print(f"{Fore.YELLOW}{row}{Style.RESET_ALL}")
+            else:
+                print(row)
+        return results
+
+    print(header)
+    print("-" * len(header))
+    orig_verb, orig_doplot = foil.param.verb, foil.param.doplot
+    foil.param.verb = 0
+    foil.param.doplot = False
+    results = []
+    for _, mach_val, re_val in pairs:
+        results.extend(
+            _run_multi_polar_pair(
+                foil, mach_val, re_val, inner_mode, inner_vals, base_args, visc_flag, live_print=True
+            )
+        )
+    foil.param.verb = orig_verb
+    foil.param.doplot = orig_doplot
+    return results
+
+
 # ==============================================================================
 #  MAIN ROUTING SEQUENCE
 # ==============================================================================
@@ -1350,14 +1550,17 @@ def main() -> None:
     foil.param.verb = 0 if args.quiet else 1
     foil.param.niglob = args.iter
     foil.param.ncrit = args.ncrit
+    foil.param.Tu = args.turbulence
+    foil.param.ks = args.roughness
     foil.param.xtr_upper, foil.param.xtr_lower = args.xtr[0], args.xtr[1]
     foil.param.timeout = args.timeout
     foil.param.doplot = args.plot or (args.output is not None)
     if args.output:
         foil.post.rfile = args.output
 
-    visc_flag = args.viscous or (args.re > 0)
-    if visc_flag and args.re == 0:
+    has_pos_rseq = args.rseq is not None and max(args.rseq[0], args.rseq[1]) > 0
+    visc_flag = args.viscous or (args.re > 0) or has_pos_rseq
+    if visc_flag and args.re == 0 and not has_pos_rseq:
         args.re = 1e5  # Default initialization
 
     # Calculate and Display PROFOIL Exact Geometric Diagnostics
@@ -1373,38 +1576,50 @@ def main() -> None:
             f"[*] Camber:    {geo['c_max'] * 100:.2f}% at {geo['x_c_max'] * 100:.1f}% c"
         )
         print(f"[*] LE Radius: {geo['le_radius']:.5f}{Style.RESET_ALL}")
-        if visc_flag:
+        if visc_flag or args.mseq is not None:
+            from .core import compute_effective_ncrit
+
+            re_disp = f"[{args.rseq[0]:.2e}..{args.rseq[1]:.2e}]" if args.rseq is not None else f"{args.re:.2e}"
+            ma_disp = f"[{args.mseq[0]:.3f}..{args.mseq[1]:.3f}]" if args.mseq is not None else f"{args.mach:.3f}"
+            eff_ncrit = compute_effective_ncrit(args.ncrit, args.turbulence, args.roughness)
+            env_parts = []
+            if args.turbulence > 0.0:
+                env_parts.append(f"Tu={args.turbulence:g}")
+            if args.roughness > 0.0:
+                env_parts.append(f"ks={args.roughness:g}")
+            ncrit_disp = f"{eff_ncrit:.2f} ({', '.join(env_parts)})" if env_parts else f"{eff_ncrit}"
             print(
-                f"{Fore.CYAN}[*] Aerodynamics: Re = {args.re:.2e} | Mach = {args.mach:.3f} | Ncrit = {args.ncrit}{Style.RESET_ALL}\n"
+                f"{Fore.CYAN}[*] Aerodynamics: Re = {re_disp} | Mach = {ma_disp} | Ncrit = {ncrit_disp}{Style.RESET_ALL}\n"
             )
 
     # --------------------------------------------------------------------------
     # 5. Routing: Sweep vs Single Point Analysis
     # --------------------------------------------------------------------------
-    sweep_mode, sweep_vals = None, None
+    if args.aseq and args.cseq:
+        parser.error("argument --cseq: not allowed with argument --aseq")
 
     def generate_sweep(seq):
-        if seq[2] == 0: return np.array([seq[0]])
-        start, end, step = seq[0], seq[1], seq[2]
+        start, end, step = float(seq[0]), float(seq[1]), float(seq[2])
+        if step == 0.0:
+            return np.array([start])
         vals = np.arange(start, end + step * 0.0001, step).tolist()
-        if vals[-1] < end - 1e-7:
-            vals.append(end)
-        return np.round(vals, decimals=4)
+        if vals:
+            if (step > 0 and vals[-1] < end - 1e-7) or (step < 0 and vals[-1] > end + 1e-7):
+                vals.append(end)
+        else:
+            vals = [start]
+        return np.round(vals, decimals=6)
 
-    if args.aseq:
-        sweep_mode = "alpha"
-        sweep_vals = generate_sweep(args.aseq)
-    elif args.cseq:
-        sweep_mode = "cl"
-        sweep_vals = generate_sweep(args.cseq)
-    elif args.mseq:
-        sweep_mode = "mach"
-        sweep_vals = generate_sweep(args.mseq)
-    elif args.rseq:
-        sweep_mode = "re"
-        sweep_vals = generate_sweep(args.rseq)
+    active_seqs = [
+        name for name, flag in [("alpha", args.aseq), ("cl", args.cseq), ("mach", args.mseq), ("re", args.rseq)]
+        if flag is not None
+    ]
 
-    if sweep_mode is not None:
+    if len(active_seqs) == 1:
+        sweep_mode = active_seqs[0]
+        seq_map = {"alpha": args.aseq, "cl": args.cseq, "mach": args.mseq, "re": args.rseq}
+        sweep_vals = generate_sweep(seq_map[sweep_mode])
+
         if not args.quiet:
             print_header(
                 f"Executing Parametric {sweep_mode.upper()} Sweep ({len(sweep_vals)} points)"
@@ -1412,20 +1627,57 @@ def main() -> None:
 
         active_cores = args.cores
         if active_cores == 1 and len(sweep_vals) > 100:
-            # Auto-parallelization for large sweeps
             active_cores = max(1, os.cpu_count() // 2)
 
         if active_cores > 1:
             polar_results = run_parallel_sweep(
                 foil_kwargs, sweep_mode, sweep_vals, args, visc_flag, active_cores
             )
-            # Re-print results nicely for parallel jobs
+            has_flap = foil.geom.xzhinge is not None
+            header = _sweep_header(has_flap, visc_flag, multi=False)
+            print(header)
+            print("-" * len(header))
             for r in polar_results:
-                print(
-                    f" {r['sweep_var']:6.3f} | {r['alpha']:7.3f} | {r['cl']:8.4f} | {r['cd']:8.5f} | {r['cm']:8.4f}"
-                )
+                row = _format_sweep_row(r, has_flap, visc_flag, multi=False)
+                if r.get("solver") == "AeroMoE":
+                    print(f"{Fore.YELLOW}{row}{Style.RESET_ALL}")
+                else:
+                    print(row)
         else:
             polar_results = run_sweep(foil, sweep_mode, sweep_vals, args, visc_flag)
+
+        if args.polar:
+            write_polar_csv(args.polar, foil.geom.name, polar_results)
+        if (args.plot or args.output) and polar_results:
+            from .postprocess import plot_polar
+
+            plot_polar(polar_results, foil_name=foil.geom.name)
+
+    elif len(active_seqs) >= 2:
+        inner_mode = "cl" if args.cseq is not None else "alpha"
+        if args.cseq is not None:
+            inner_vals = generate_sweep(args.cseq)
+        elif args.aseq is not None:
+            inner_vals = generate_sweep(args.aseq)
+        else:
+            inner_vals = np.array([args.alpha if args.alpha is not None else 0.0])
+
+        r_vals = generate_sweep(args.rseq) if args.rseq is not None else np.array([args.re if args.re > 0 else 1e5])
+        m_vals = generate_sweep(args.mseq) if args.mseq is not None else np.array([args.mach])
+        total_pts = len(inner_vals) * len(r_vals) * len(m_vals)
+
+        if not args.quiet:
+            print_header(
+                f"Executing Multi-Dimensional Sweep ({len(m_vals)} Mach x {len(r_vals)} Re x {len(inner_vals)} {inner_mode.upper()} = {total_pts} points)"
+            )
+
+        active_cores = args.cores
+        if active_cores == 1 and total_pts > 100:
+            active_cores = max(1, os.cpu_count() // 2)
+
+        polar_results = run_multi_sweep(
+            foil, foil_kwargs, inner_mode, inner_vals, r_vals, m_vals, args, visc_flag, active_cores
+        )
 
         if args.polar:
             write_polar_csv(args.polar, foil.geom.name, polar_results)
@@ -1503,6 +1755,8 @@ def main() -> None:
         # 7. Final Results Formatting
         # --------------------------------------------------------------------------
         print_header("AERODYNAMIC INTEGRATION RESULTS", char="-")
+        solver_used = getattr(foil.post, "solver_source", "IBL" if visc_flag else "Inviscid")
+        print(f"  Solver:       {solver_used}")
         print(f"  Alpha:        {foil.oper.alpha:8.4f} deg")
         print(f"  Cl:           {foil.post.cl:8.4f}")
         print(f"  Cm:           {foil.post.cm:8.4f}")

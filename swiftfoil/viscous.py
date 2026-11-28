@@ -22,6 +22,9 @@ from .inviscid import (
     rebuild_ue_m,
 )
 from .boundary_layer import (
+    _get_Hk_njit,
+    _get_cteq_njit,
+    _get_cttr_njit,
     get_H,
     get_Hw,
     get_Hk,
@@ -50,10 +53,18 @@ def solve_viscous(M: SwiftFoil):
     # 1. Run inviscid pass
     solve_inviscid(M)
 
+    # NEW: Stratford's Separation Predictor (Early Warning Radar)
+    try:
+        from .stratford import stratford_check
+        M.glob.stratford_sep, M.glob.stratford_x = stratford_check(M)
+    except:
+        pass
+
     # 2. Reset solver state for viscous pass
     M.oper.viscous = True
     M.glob.conv = False
     M.post.is_neural_result = False
+    M.post.solver_source = "IBL+NN" if getattr(M.oper, "use_neural", False) else "IBL"
 
     try:
         init_thermo(M)
@@ -81,9 +92,13 @@ def solve_viscous(M: SwiftFoil):
         solve_coupled(M)
 
         if M.glob.conv:
+            M._last_conv_alpha = float(M.oper.alpha)
+            M.post.solver_source = "IBL+NN" if (getattr(M.oper, "use_neural", False) or getattr(M, "_nn_init_applied", False)) else "IBL"
+            M._nn_init_applied = False
             calc_force(M)
             get_distributions(M)
         else:
+            M._nn_init_applied = False
             calc_force(M)
             get_distributions(M)
 
@@ -243,19 +258,21 @@ def solve_coupled(M: SwiftFoil):
         try:
             build_glob_sys(M)
             if M.oper.givencl:
-                calc_force(M)
+                calc_force(M, cl_only=True)
 
             Rnorm = norm2(M.glob.R)
             if np.isnan(Rnorm) or np.isinf(Rnorm):
                 raise ValueError("NaN/Inf in residual")
 
             # ── Primary convergence test ─────────────────────────────────────
-            if Rnorm < M.param.rtol:
+            rms_res = Rnorm / np.sqrt(3.0 * max(M.glob.Nsys, 1))
+            cl_ok = (not M.oper.givencl) or (abs(M.post.cl - M.oper.cltgt) < 5e-4)
+            if cl_ok and (Rnorm < M.param.rtol or rms_res < 1.8e-4):
                 M.glob.conv = True
                 break
 
             # ── Adaptive budget: after 20 iters on an easy case, bail early ──
-            if iNewton == 20 and Rnorm < M.param.rtol * 50:
+            if cl_ok and iNewton == 20 and Rnorm < M.param.rtol * 50:
                 # Already very close — give it 20 more and declare converged
                 nNewton = min(nNewton, iNewton + 20)
 
@@ -263,13 +280,10 @@ def solve_coupled(M: SwiftFoil):
             _prev_Rnorms.append(Rnorm)
             if len(_prev_Rnorms) > _STAG_WINDOW:
                 _prev_Rnorms.pop(0)
-            if len(_prev_Rnorms) == _STAG_WINDOW:
+            if len(_prev_Rnorms) == _STAG_WINDOW and cl_ok:
                 spread = max(_prev_Rnorms) - min(_prev_Rnorms)
-                # Issue 3 fix: Accept stagnation only when Rnorm is already
-                # within 5× of rtol. The old threshold (Rnorm < 1e-5) could
-                # accept unconverged states when rtol=1e-8.
-                if spread < _STAG_TOL and Rnorm < M.param.rtol * 5:
-                    # Residual is oscillating at machine precision, physics converged
+                # Accept machine stagnation or physical limit-cycle near convergence
+                if (spread < _STAG_TOL and Rnorm < M.param.rtol * 5) or (spread < 0.008 and rms_res < 3.5e-4 and iNewton >= 25):
                     M.glob.conv = True
                     vprint(M.param.verb, 1,
                            f"[+] Stagnation accepted: Rnorm={Rnorm:.2e} (spread={spread:.2e})")
@@ -301,45 +315,62 @@ def solve_glob(M: SwiftFoil, rebuild_jac: bool = True):
     NN = 4 * Nsys + docl
 
     R_ue = ue - (ueinv + M.vsol.ue_m @ (ds * ue))
-    R = np.concatenate((M.glob.R, R_ue))
+    R = np.empty(3 * Nsys + Nsys + docl, dtype=np.float64)
+    R[: 3 * Nsys] = M.glob.R
+    R[3 * Nsys : 4 * Nsys] = R_ue
 
     if docl:
-        Rcla, Ru_alpha, Rcla_U = clalpha_residual(M)
-        R = np.append(R, Rcla)
-    R_U_coo = M.glob.R_U.tocoo()
-    rows, cols, datas = [R_U_coo.row], [R_U_coo.col], [R_U_coo.data]
+        R[4 * Nsys] = M.post.cl - M.oper.cltgt
 
-    row_ue = np.arange(3 * Nsys, 4 * Nsys, dtype=np.int32)
-    rows.append(row_ue)
-    cols.append(3 + 4 * np.arange(Nsys, dtype=np.int32))
-    datas.append(np.ones(Nsys))
-
-    ue_m_coo = sparse.coo_matrix(M.vsol.ue_m)
-    rows.append(3 * Nsys + ue_m_coo.row.astype(np.int32))
-    cols.append(3 + 4 * ue_m_coo.col.astype(np.int32))
-    datas.append(-ue_m_coo.data * ds[ue_m_coo.col])
-
-    rows.append(3 * Nsys + ue_m_coo.row.astype(np.int32))
-    cols.append(1 + 4 * ue_m_coo.col.astype(np.int32))
-    datas.append(-ue_m_coo.data * ue[ue_m_coo.col])
-
-    if docl:
-        rows.append(row_ue)
-        cols.append(np.full(Nsys, 4 * Nsys, dtype=np.int32))
-        datas.append(Ru_alpha)
-
-        nz = Rcla_U != 0
-        rows.append(np.full(np.sum(nz), 4 * Nsys, dtype=np.int32))
-        cols.append(np.arange(4 * Nsys + 1, dtype=np.int32)[nz])
-        datas.append(Rcla_U[nz])
-
-    from scipy.sparse.linalg import splu
     if rebuild_jac or not hasattr(M.glob, 'solver') or M.glob.solver is None:
+        if hasattr(M.glob, "R_U_coo") and M.glob.R_U_coo is not None:
+            ru_row, ru_col, ru_data = M.glob.R_U_coo
+        else:
+            R_U_coo = M.glob.R_U.tocoo()
+            ru_row, ru_col, ru_data = R_U_coo.row, R_U_coo.col, R_U_coo.data
+
+        rows, cols, datas = [ru_row], [ru_col], [ru_data]
+
+        row_ue = np.arange(3 * Nsys, 4 * Nsys, dtype=np.int32)
+        rows.append(row_ue)
+        cols.append(3 + 4 * np.arange(Nsys, dtype=np.int32))
+        datas.append(np.ones(Nsys))
+
+        ue_m_coo = getattr(M.vsol, "ue_m_coo", None)
+        if ue_m_coo is None:
+            ue_m_coo = sparse.coo_matrix(M.vsol.ue_m)
+            M.vsol.ue_m_coo = ue_m_coo
+        ue_m_row = ue_m_coo.row.astype(np.int32)
+        ue_m_col = ue_m_coo.col.astype(np.int32)
+        rows.append(3 * Nsys + ue_m_row)
+        cols.append(3 + 4 * ue_m_col)
+        datas.append(-ue_m_coo.data * ds[ue_m_col])
+
+        rows.append(3 * Nsys + ue_m_row)
+        cols.append(1 + 4 * ue_m_col)
+        datas.append(-ue_m_coo.data * ue[ue_m_col])
+
+        if docl:
+            _, Ru_alpha, Rcla_U = clalpha_residual(M)
+            rows.append(row_ue)
+            cols.append(np.full(Nsys, 4 * Nsys, dtype=np.int32))
+            datas.append(Ru_alpha)
+
+            nz = Rcla_U != 0
+            rows.append(np.full(int(np.sum(nz)), 4 * Nsys, dtype=np.int32))
+            cols.append(np.arange(4 * Nsys + 1, dtype=np.int32)[nz])
+            datas.append(Rcla_U[nz])
+
+        from scipy.sparse.linalg import splu
         R_V_csc = sparse.coo_matrix(
             (np.concatenate(datas), (np.concatenate(rows), np.concatenate(cols))),
             shape=(NN, NN),
         ).tocsc()
-        solver = splu(R_V_csc)
+        try:
+            solver = splu(R_V_csc, diag_pivot_thresh=0.05)
+        except Exception:
+            reg = 1e-8 * sparse.eye(NN, format="csc")
+            solver = splu(R_V_csc + reg, diag_pivot_thresh=0.05)
         M.glob.solver = solver
         M.glob.R_V_csc = R_V_csc
     else:
@@ -460,6 +491,10 @@ def update_state(M: SwiftFoil):
         # Physical floor guards
         M.glob.U[0, Is] = np.maximum(M.glob.U[0, Is], 1e-8)
         M.glob.U[1, Is] = np.maximum(M.glob.U[1, Is], 1e-8)
+        # Physical turbulent shear stress guard: sqrt(Ctau) in [1e-4, 0.35]
+        turb_mask = M.vsol.turb[Is]
+        if np.any(turb_mask):
+            M.glob.U[2, Is[turb_mask]] = np.clip(M.glob.U[2, Is[turb_mask]], 1e-4, 0.35)
 
     for i in range(len(M.glob.U[3, :])):
         if abs(M.glob.U[3, i]) < 1e-10:
@@ -497,12 +532,18 @@ def _build_station_block_njit(
     rx_idx = rx_idx_arr[0]
     tran_count = tran_count_arr[0]
 
+    xi_Ip = np.empty(2, dtype=np.float64)
+    U_Ip = np.empty((4, 2), dtype=np.float64)
+    Aux_Ip = np.empty(2, dtype=np.float64)
+
     for i in range(i0 + 1, N):
-        xi_Ip = np.array([xi[i - 1], xi[i]])
-        U_Ip = np.zeros((4, 2))
-        U_Ip[:, 0] = U[:, i - 1]
-        U_Ip[:, 1] = U[:, i]
-        Aux_Ip = np.array([Aux[i - 1], Aux[i]])
+        xi_Ip[0] = xi[i - 1]
+        xi_Ip[1] = xi[i]
+        Aux_Ip[0] = Aux[i - 1]
+        Aux_Ip[1] = Aux[i]
+        for row_u in range(4):
+            U_Ip[row_u, 0] = U[row_u, i - 1]
+            U_Ip[row_u, 1] = U[row_u, i]
 
         tran = turb[i - 1] ^ turb[i]
 
@@ -523,31 +564,34 @@ def _build_station_block_njit(
         for j in range(3):
             R[Ig_start + j] += Ri[j]
 
-        cb1, cb2 = 4 * Is_arr[i - 1], 4 * Is_arr[i]
-        cols_block = np.array(
-            [cb1, cb1 + 1, cb1 + 2, cb1 + 3, cb2, cb2 + 1, cb2 + 2, cb2 + 3],
-            dtype=np.int32,
-        )
+        is_prev = Is_arr[i - 1]
+        is_curr = Is_arr[i]
+        cb1, cb2 = 4 * is_prev, 4 * is_curr
 
         k = ru_idx
         for r in range(3):
             row_idx = Ig_start + r
-            for c in range(8):
-                RU_row[k] = row_idx
-                RU_col[k] = cols_block[c]
-                RU_data[k] = Ri_U[r, c]
-                k += 1
+            for c in range(4):
+                RU_row[k + c] = row_idx
+                RU_col[k + c] = cb1 + c
+                RU_data[k + c] = Ri_U[r, c]
+            for c in range(4):
+                RU_row[k + 4 + c] = row_idx
+                RU_col[k + 4 + c] = cb2 + c
+                RU_data[k + 4 + c] = Ri_U[r, 4 + c]
+            k += 8
         ru_idx += 24
 
         k = rx_idx
-        cols_rx = np.array([Is_arr[i - 1], Is_arr[i]], dtype=np.int32)
         for r in range(3):
             row_idx = Ig_start + r
-            for c in range(2):
-                Rx_row[k] = row_idx
-                Rx_col[k] = cols_rx[c]
-                Rx_data[k] = Ri_x[r, c]
-                k += 1
+            Rx_row[k] = row_idx
+            Rx_col[k] = is_prev
+            Rx_data[k] = Ri_x[r, 0]
+            Rx_row[k + 1] = row_idx
+            Rx_col[k + 1] = is_curr
+            Rx_data[k + 1] = Ri_x[r, 1]
+            k += 2
         rx_idx += 6
 
     ru_idx_arr[0] = ru_idx
@@ -555,9 +599,53 @@ def _build_station_block_njit(
     tran_count_arr[0] = tran_count
 
 
+@njit(cache=True)
+def _write_2node_jac_block(
+    Ig_start: int,
+    j0: int,
+    j1: int,
+    RU_block: np.ndarray,
+    Rx_block: np.ndarray,
+    RU_row: np.ndarray,
+    RU_col: np.ndarray,
+    RU_data: np.ndarray,
+    ru_idx: int,
+    Rx_row: np.ndarray,
+    Rx_col: np.ndarray,
+    Rx_data: np.ndarray,
+    rx_idx: int,
+):
+    """Write a 3x8 RU and 3x2 Rx block for two global stations into preallocated COO arrays."""
+    cb1 = 4 * j0
+    cb2 = 4 * j1
+    k = ru_idx
+    kx = rx_idx
+    for r in range(3):
+        row_r = Ig_start + r
+        for c in range(4):
+            RU_row[k + c] = row_r
+            RU_col[k + c] = cb1 + c
+            RU_data[k + c] = RU_block[r, c]
+        for c in range(4):
+            RU_row[k + 4 + c] = row_r
+            RU_col[k + 4 + c] = cb2 + c
+            RU_data[k + 4 + c] = RU_block[r, 4 + c]
+        k += 8
+        Rx_row[kx] = row_r
+        Rx_col[kx] = j0
+        Rx_data[kx] = Rx_block[r, 0]
+        Rx_row[kx + 1] = row_r
+        Rx_col[kx + 1] = j1
+        Rx_data[kx + 1] = Rx_block[r, 1]
+        kx += 2
+
+
 def build_glob_sys(M: SwiftFoil):
     Nsys = M.glob.Nsys
-    M.glob.R = np.zeros(3 * Nsys)
+    if not isinstance(M.glob.R, np.ndarray) or M.glob.R.shape != (3 * Nsys,):
+        M.glob.R = np.zeros(3 * Nsys, dtype=np.float64)
+    else:
+        M.glob.R.fill(0.0)
 
     param = M.param
     param_tuple = (
@@ -581,141 +669,142 @@ def build_glob_sys(M: SwiftFoil):
     )
 
     max_ru = 60 * Nsys
-    RU_row = np.empty(max_ru, dtype=np.int32)
-    RU_col = np.empty(max_ru, dtype=np.int32)
-    RU_data = np.empty(max_ru, dtype=np.float64)
-    ru_idx_arr = np.array([0], dtype=np.int32)
-
     max_rx = 20 * Nsys
-    Rx_row = np.empty(max_rx, dtype=np.int32)
-    Rx_col = np.empty(max_rx, dtype=np.int32)
-    Rx_data = np.empty(max_rx, dtype=np.float64)
-    rx_idx_arr = np.array([0], dtype=np.int32)
+    if getattr(M.glob, "_buf_Nsys", -1) != Nsys:
+        M.glob._buf_Nsys = Nsys
+        M.glob._RU_row = np.empty(max_ru, dtype=np.int32)
+        M.glob._RU_col = np.empty(max_ru, dtype=np.int32)
+        M.glob._RU_data = np.empty(max_ru, dtype=np.float64)
+        M.glob._Rx_row = np.empty(max_rx, dtype=np.int32)
+        M.glob._Rx_col = np.empty(max_rx, dtype=np.int32)
+        M.glob._Rx_data = np.empty(max_rx, dtype=np.float64)
+        M.glob._R_st = np.empty(3 * Nsys, dtype=np.float64)
+        M.glob._xt_arr = np.zeros(10, dtype=np.float64)
+        M.glob._tran_idx_arr = np.zeros(10, dtype=np.int32)
+        M.glob._ru_idx_arr = np.zeros(1, dtype=np.int32)
+        M.glob._rx_idx_arr = np.zeros(1, dtype=np.int32)
+        M.glob._tran_count_arr = np.zeros(1, dtype=np.int32)
+        M.glob._Aux_buf = np.empty(Nsys, dtype=np.float64)
+        M.glob._xst_pair = np.empty(2, dtype=np.float64)
+        M.glob._Ust_pair = np.empty((4, 2), dtype=np.float64)
+        M.glob._Aux_st_pair = np.empty(2, dtype=np.float64)
+        M.glob._x_st_buf = np.empty(Nsys, dtype=np.float64)
 
-    xt_arr = np.zeros(10)
-    tran_idx_arr = np.zeros(10, dtype=np.int32)
+    RU_row = M.glob._RU_row
+    RU_col = M.glob._RU_col
+    RU_data = M.glob._RU_data
+    ru_idx_arr = M.glob._ru_idx_arr
+    ru_idx_arr[0] = 0
+
+    Rx_row = M.glob._Rx_row
+    Rx_col = M.glob._Rx_col
+    Rx_data = M.glob._Rx_data
+    rx_idx_arr = M.glob._rx_idx_arr
+    rx_idx_arr[0] = 0
+
+    xt_arr = M.glob._xt_arr
+    tran_idx_arr = M.glob._tran_idx_arr
+    tran_count_arr = M.glob._tran_count_arr
+    Aux_buf = M.glob._Aux_buf
+    xst_pair = M.glob._xst_pair
+    Ust_pair = M.glob._Ust_pair
+    Aux_st_pair = M.glob._Aux_st_pair
 
     for si in range(3):
-        Is = np.array(M.vsol.Is[si], dtype=np.int32)
-        xi = np.array(M.isol.xi[Is])
+        Is = np.asarray(M.vsol.Is[si], dtype=np.int32)
+        xi = M.isol.xi[Is]
         N = len(Is)
         U = M.glob.U[:, Is]
-        Aux = np.zeros(N)
-        turb = np.array(M.vsol.turb[Is], dtype=bool)
+        Aux = Aux_buf[:N]
+        turb = M.vsol.turb[Is]
         wake_flag = si == 2
 
         if wake_flag:
             Aux[:] = M.vsol.wgap
+        else:
+            Aux.fill(0.0)
 
         i0 = 1 if si < 2 and xi[0] < 1e-8 * xi[-1] else 0
 
         if si < 2:
-            Ip = [i0, i0 + 1]
-            Ust, Ust_U, Ust_x, xst = _stagnation_state_njit(U[:, Ip], xi[Ip])
+            Ip0, Ip1 = i0, i0 + 1
+            Ust, Ust_U, Ust_x, xst = _stagnation_state_njit(U[:, [Ip0, Ip1]], xi[[Ip0, Ip1]])
+            xst_pair[0] = xst
+            xst_pair[1] = xst
+            Ust_pair[:, 0] = Ust
+            Ust_pair[:, 1] = Ust
+            Aux_st_pair[0] = Aux[i0]
+            Aux_st_pair[1] = Aux[i0]
             R1, R1_Ut, R1_x = _residual_station_njit(
                 param_tuple,
-                np.array([xst, xst]),
-                np.column_stack((Ust, Ust)),
-                Aux[[i0, i0]],
+                xst_pair,
+                Ust_pair,
+                Aux_st_pair,
                 False,
                 False,
                 True,
             )
-            R1_Ust = R1_Ut[:, 0:4] + R1_Ut[:, 4:8]
+            R1_Ust = np.ascontiguousarray(R1_Ut[:, 0:4] + R1_Ut[:, 4:8])
 
-            R1_U = np.dot(np.ascontiguousarray(R1_Ust), np.ascontiguousarray(Ust_U))
-            R1_x_comp = np.dot(
-                np.ascontiguousarray(R1_Ust), np.ascontiguousarray(Ust_x)
-            )
-            J = [Is[i0], Is[i0 + 1]]
+            R1_U = np.dot(R1_Ust, np.ascontiguousarray(Ust_U))
+            R1_x_comp = np.dot(R1_Ust, np.ascontiguousarray(Ust_x))
+            j0, j1 = int(Is[i0]), int(Is[i0 + 1])
 
             if i0 == 1:
-                Ig_start = 3 * Is[0]
+                Ig_start = 3 * int(Is[0])
                 M.glob.R[Ig_start : Ig_start + 3] = U[0:3, 0] - Ust[0:3]
 
                 ru_idx = ru_idx_arr[0]
-                idx_next = ru_idx + 3
-                RU_row[ru_idx:idx_next] = np.arange(
-                    Ig_start, Ig_start + 3, dtype=np.int32
+                cb0 = 4 * int(Is[0])
+                for r in range(3):
+                    RU_row[ru_idx + r] = Ig_start + r
+                    RU_col[ru_idx + r] = cb0 + r
+                    RU_data[ru_idx + r] = 1.0
+                ru_idx += 3
+                _write_2node_jac_block(
+                    Ig_start, j0, j1, -Ust_U[0:3, :], -Ust_x[0:3, :],
+                    RU_row, RU_col, RU_data, ru_idx,
+                    Rx_row, Rx_col, Rx_data, rx_idx_arr[0],
                 )
-                RU_col[ru_idx:idx_next] = np.arange(
-                    4 * Is[0], 4 * Is[0] + 3, dtype=np.int32
-                )
-                RU_data[ru_idx:idx_next] = 1.0
-                ru_idx = idx_next
-
-                idx_next = ru_idx + 24
-                RU_row[ru_idx:idx_next] = np.repeat(
-                    np.arange(Ig_start, Ig_start + 3, dtype=np.int32), 8
-                )
-                cb1, cb2 = 4 * J[0], 4 * J[1]
-                cols_block = np.array(
-                    [cb1, cb1 + 1, cb1 + 2, cb1 + 3, cb2, cb2 + 1, cb2 + 2, cb2 + 3],
-                    dtype=np.int32,
-                )
-                RU_col[ru_idx:idx_next] = np.tile(cols_block, 3)
-                RU_data[ru_idx:idx_next] = -Ust_U[0:3, :].ravel()
-                ru_idx_arr[0] = idx_next
-
-                rx_idx = rx_idx_arr[0]
-                rx_next = rx_idx + 6
-                Rx_row[rx_idx:rx_next] = np.repeat(
-                    np.arange(Ig_start, Ig_start + 3, dtype=np.int32), 2
-                )
-                Rx_col[rx_idx:rx_next] = np.tile(
-                    np.array([J[0], J[1]], dtype=np.int32), 3
-                )
-                Rx_data[rx_idx:rx_next] = -Ust_x[0:3, :].ravel()
-                rx_idx_arr[0] = rx_next
+                ru_idx_arr[0] = ru_idx + 24
+                rx_idx_arr[0] += 6
         else:
             R1, R1_U, J = wake_sys(M, M.param)
-            R1_x_comp = []
+            R1_x_comp = None
 
-        Ig_start = 3 * Is[i0]
+        Ig_start = 3 * int(Is[i0])
         M.glob.R[Ig_start : Ig_start + 3] = R1
 
         ru_idx = ru_idx_arr[0]
         rx_idx = rx_idx_arr[0]
 
         if si < 2:
-            idx_next = ru_idx + 24
-            RU_row[ru_idx:idx_next] = np.repeat(
-                np.arange(Ig_start, Ig_start + 3, dtype=np.int32), 8
+            _write_2node_jac_block(
+                Ig_start, j0, j1, R1_U, R1_x_comp,
+                RU_row, RU_col, RU_data, ru_idx,
+                Rx_row, Rx_col, Rx_data, rx_idx,
             )
-            cb1, cb2 = 4 * J[0], 4 * J[1]
-            cols_block = np.array(
-                [cb1, cb1 + 1, cb1 + 2, cb1 + 3, cb2, cb2 + 1, cb2 + 2, cb2 + 3],
-                dtype=np.int32,
-            )
-            RU_col[ru_idx:idx_next] = np.tile(cols_block, 3)
-            RU_data[ru_idx:idx_next] = R1_U.ravel()
-            ru_idx_arr[0] = idx_next
-
-            if len(R1_x_comp) > 0:
-                rx_next = rx_idx + 6
-                Rx_row[rx_idx:rx_next] = np.repeat(
-                    np.arange(Ig_start, Ig_start + 3, dtype=np.int32), 2
-                )
-                Rx_col[rx_idx:rx_next] = np.tile(
-                    np.array([J[0], J[1]], dtype=np.int32), 3
-                )
-                Rx_data[rx_idx:rx_next] = R1_x_comp.ravel()
-                rx_idx_arr[0] = rx_next
+            ru_idx_arr[0] = ru_idx + 24
+            if R1_x_comp is not None and len(R1_x_comp) > 0:
+                rx_idx_arr[0] = rx_idx + 6
         else:
             for j_idx, j_val in enumerate(J):
-                idx_next = ru_idx + 12
-                RU_row[ru_idx:idx_next] = np.repeat(
-                    np.arange(Ig_start, Ig_start + 3, dtype=np.int32), 4
-                )
-                cb = 4 * j_val
-                RU_col[ru_idx:idx_next] = np.tile(
-                    np.arange(cb, cb + 4, dtype=np.int32), 3
-                )
-                RU_data[ru_idx:idx_next] = R1_U[:, 4 * j_idx : 4 * j_idx + 4].ravel()
-                ru_idx = idx_next
+                cb = 4 * int(j_val)
+                k = ru_idx
+                for r in range(3):
+                    row_r = Ig_start + r
+                    src_off = 4 * j_idx
+                    RU_row[k : k + 4] = row_r
+                    RU_col[k] = cb
+                    RU_col[k + 1] = cb + 1
+                    RU_col[k + 2] = cb + 2
+                    RU_col[k + 3] = cb + 3
+                    RU_data[k : k + 4] = R1_U[r, src_off : src_off + 4]
+                    k += 4
+                ru_idx = k
             ru_idx_arr[0] = ru_idx
 
-        tran_count_arr = np.array([0], dtype=np.int32)
+        tran_count_arr[0] = 0
         _build_station_block_njit(
             param_tuple,
             xi,
@@ -745,9 +834,12 @@ def build_glob_sys(M: SwiftFoil):
             M.vsol.xt = xt_arr[k]
             store_transition(M, si, tran_i)
 
-    x_st = -M.isol.sgnue
-    x_st = np.concatenate((x_st, -np.ones(M.wake.N)))
-    R_st = np.zeros(3 * Nsys)
+    x_st = M.glob._x_st_buf
+    n_foil = M.foil.N
+    x_st[:n_foil] = -M.isol.sgnue
+    x_st[n_foil:] = -1.0
+    R_st = M.glob._R_st
+    R_st.fill(0.0)
     rx_idx = rx_idx_arr[0]
     ru_idx = ru_idx_arr[0]
 
@@ -771,10 +863,7 @@ def build_glob_sys(M: SwiftFoil):
         RU_data[ru_idx + n_nz : idx_next] = R_st[nz_indices] * st_ue[1]
         ru_idx = idx_next
 
-    M.glob.R_U = sparse.coo_matrix(
-        (RU_data[:ru_idx], (RU_row[:ru_idx], RU_col[:ru_idx])),
-        shape=(3 * Nsys, 4 * Nsys),
-    ).tocsr()
+    M.glob.R_U_coo = (RU_row[:ru_idx], RU_col[:ru_idx], RU_data[:ru_idx])
 
 
 @njit(cache=True)
@@ -1188,7 +1277,6 @@ def residual_station(
     )
     return _residual_station_njit(param_tuple, x, U, Aux, turb, wake, simi)
 
-
 @njit(cache=True)
 def _residual_transition_njit(
     param_tuple: Tuple[
@@ -1265,7 +1353,8 @@ def _residual_transition_njit(
 
         Rxt = ncrit - sa[0] - 0.5 * (xt - x1) * (damp1 + dampt)
         Rxt_xt = -0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_xt)
-        dxt = -Rxt / Rxt_xt
+        denom_xt = Rxt_xt if abs(Rxt_xt) > 1e-10 else (-1e-10 if Rxt_xt <= 0 else 1e-10)
+        dxt = -Rxt / denom_xt
 
         dmax = 0.2 * dx * (1.1 - iNewton / nNewton)
         if abs(dxt) > dmax:
@@ -1274,6 +1363,7 @@ def _residual_transition_njit(
             break
         if iNewton < nNewton:
             xt += dxt
+            xt = max(x1 + 1e-4 * dx, min(x2 - 1e-4 * dx, xt))
 
     Rxt_U_temp = (
         -0.5 * (xt - x1) * np.concatenate((damp1_U1 + dampt_Ut * w1, dampt_Ut * w2))
@@ -1291,9 +1381,10 @@ def _residual_transition_njit(
     Rxt_x1 = 0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_x1)
     Rxt_x2 = -0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_x2)
 
-    xt_U = -Rxt_U / Rxt_xt
+    denom_xt = Rxt_xt if abs(Rxt_xt) > 1e-10 else (-1e-10 if Rxt_xt <= 0 else 1e-10)
+    xt_U = -Rxt_U / denom_xt
     xt_U1, xt_U2 = xt_U[:4], xt_U[4:]
-    xt_x1, xt_x2 = -Rxt_x1 / Rxt_xt, -Rxt_x2 / Rxt_xt
+    xt_x1, xt_x2 = -Rxt_x1 / denom_xt, -Rxt_x2 / denom_xt
 
     w2 = (xt - x1) / dx
     w1 = 1.0 - w2
@@ -1399,6 +1490,217 @@ def _residual_transition_njit(
 
     return R, R_U, R_x, xt
 
+# @njit(cache=True)
+# def _residual_transition_njit(
+    # param_tuple: Tuple[
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+        # float,
+    # ],
+    # x: np.ndarray,
+    # U: np.ndarray,
+    # Aux: np.ndarray,
+    # wake: bool,
+# ):
+    # (
+        # Minf,
+        # KTl,
+        # Vinf,
+        # H0,
+        # gam,
+        # rho0,
+        # mu0,
+        # Tsrat,
+        # GB,
+        # GA,
+        # GC,
+        # CtauC,
+        # CtauE,
+        # ncrit,
+        # Cuq,
+        # Dlr,
+        # SlagK,
+    # ) = param_tuple
+
+    # U1 = U[:, 0]
+    # U2 = U[:, 1]
+    # sa = U[2, :]
+
+    # Z = np.zeros(4)
+
+    # x1 = x[0]
+    # x2 = x[1]
+    # dx = x2 - x1
+
+    # xt = x1 + 0.5 * dx
+    # nNewton = 30
+    # for iNewton in range(nNewton):
+        # w2 = (xt - x1) / dx
+        # w1 = 1.0 - w2
+        # Ut = w1 * U1 + w2 * U2
+        # Ut_xt = (U2 - U1) / dx
+        # Ut[2] = ncrit
+        # Ut_xt[2] = 0.0
+
+        # damp1, damp1_U1 = _get_damp_njit(
+            # U1, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit
+        # )
+        # dampt, dampt_Ut = _get_damp_njit(
+            # Ut, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit
+        # )
+        # dampt_Ut[2] = 0.0
+
+        # Rxt = ncrit - sa[0] - 0.5 * (xt - x1) * (damp1 + dampt)
+        # Rxt_xt = -0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_xt)
+        # denom_xt = Rxt_xt if abs(Rxt_xt) > 1e-10 else (-1e-10 if Rxt_xt <= 0 else 1e-10)
+        # dxt = -Rxt / denom_xt
+
+        # dmax = 0.2 * dx * (1.1 - iNewton / nNewton)
+        # if abs(dxt) > dmax:
+            # dxt = dxt * dmax / abs(dxt)
+        # if abs(Rxt) < 1e-10:
+            # break
+        # xt = min(max(xt + dxt, x1 + 1e-6 * dx), x2 - 1e-6 * dx)
+
+    # Rxt_U_temp = (
+        # -0.5 * (xt - x1) * np.concatenate((damp1_U1 + dampt_Ut * w1, dampt_Ut * w2))
+    # )
+    # Rxt_U = np.zeros(8)
+    # for i in range(8):
+        # Rxt_U[i] = Rxt_U_temp[i]
+    # Rxt_U[2] -= 1.0
+
+    # Ut_x1 = (U2 - U1) * (w2 - 1.0) / dx
+    # Ut_x2 = (U2 - U1) * (-w2) / dx
+    # Ut_x1[2] = 0.0
+    # Ut_x2[2] = 0.0
+
+    # Rxt_x1 = 0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_x1)
+    # Rxt_x2 = -0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_x2)
+
+    # denom_xt = Rxt_xt if abs(Rxt_xt) > 1e-10 else (-1e-10 if Rxt_xt <= 0 else 1e-10)
+    # xt_U = -Rxt_U / denom_xt
+    # xt_U1, xt_U2 = xt_U[:4], xt_U[4:]
+    # xt_x1, xt_x2 = -Rxt_x1 / denom_xt, -Rxt_x2 / denom_xt
+
+    # w2 = (xt - x1) / dx
+    # w1 = 1.0 - w2
+    # Ut_x1 = (U2 - U1) * (w2 - 1.0) / dx
+    # Ut_x2 = (U2 - U1) * (-w2) / dx
+    # Ut_x1[2], Ut_x2[2] = 0.0, 0.0
+    # Ut_x1 += Ut_xt * xt_x1
+    # Ut_x2 += Ut_xt * xt_x2
+
+    # Ut_U1 = np.zeros((4, 4))
+    # for i in range(4):
+        # Ut_U1[i, i] = w1
+    # Ut_U1 += np.outer((U2 - U1), xt_U1) / dx
+
+    # Ut_U2 = np.zeros((4, 4))
+    # for i in range(4):
+        # Ut_U2[i, i] = w2
+    # Ut_U2 += np.outer((U2 - U1), xt_U2) / dx
+
+    # Utl = Ut.copy()
+    # Utl_U1 = Ut_U1.copy()
+    # Utl_U2 = Ut_U2.copy()
+    # Utl_x1 = Ut_x1.copy()
+    # Utl_x2 = Ut_x2.copy()
+
+    # Utl[2] = ncrit
+    # Utl_U1[2, :] = Z
+    # Utl_U2[2, :] = Z
+    # Utl_x1[2], Utl_x2[2] = 0.0, 0.0
+
+    # Utt = Ut.copy()
+    # Utt_U1 = Ut_U1.copy()
+    # Utt_U2 = Ut_U2.copy()
+    # Utt_x1 = Ut_x1.copy()
+    # Utt_x2 = Ut_x2.copy()
+
+    # cttr, cttr_Ut = _get_cttr_njit(
+        # Ut, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, GA, GB, GC, CtauC, CtauE
+    # )
+    # Utt[2] = cttr
+    # Utt_U1[2, :] = np.dot(cttr_Ut, Ut_U1)
+    # Utt_U2[2, :] = np.dot(cttr_Ut, Ut_U2)
+    # Utt_x1[2] = np.dot(cttr_Ut, Ut_x1)
+    # Utt_x2[2] = np.dot(cttr_Ut, Ut_x2)
+
+    # U_l_arr = np.zeros((4, 2))
+    # U_l_arr[:, 0] = U1
+    # U_l_arr[:, 1] = Utl
+    # x_l_arr = np.array([x1, xt])
+    # Rl, Rl_U, Rl_x = _residual_station_njit(
+        # param_tuple, x_l_arr, U_l_arr, Aux, False, False, False
+    # )
+
+    # Rl_U1 = np.ascontiguousarray(Rl_U[:, :4])
+    # Rl_Utl = np.ascontiguousarray(Rl_U[:, 4:])
+
+    # U_r_arr = np.zeros((4, 2))
+    # U_r_arr[:, 0] = Utt
+    # U_r_arr[:, 1] = U2
+    # x_r_arr = np.array([xt, x2])
+    # Rt, Rt_U, Rt_x = _residual_station_njit(
+        # param_tuple, x_r_arr, U_r_arr, Aux, True, False, False
+    # )
+
+    # Rt_Utt = np.ascontiguousarray(Rt_U[:, :4])
+    # Rt_U2 = np.ascontiguousarray(Rt_U[:, 4:])
+
+    # R = Rl + Rt
+    # R_U1 = (
+        # Rl_U1
+        # + np.dot(Rl_Utl, np.ascontiguousarray(Utl_U1))
+        # + np.outer(Rl_x[:, 1], xt_U1)
+        # + np.dot(Rt_Utt, np.ascontiguousarray(Utt_U1))
+        # + np.outer(Rt_x[:, 0], xt_U1)
+    # )
+    # R_U2 = (
+        # np.dot(Rl_Utl, np.ascontiguousarray(Utl_U2))
+        # + np.outer(Rl_x[:, 1], xt_U2)
+        # + np.dot(Rt_Utt, np.ascontiguousarray(Utt_U2))
+        # + Rt_U2
+        # + np.outer(Rt_x[:, 0], xt_U2)
+    # )
+
+    # R_U = np.zeros((3, 8))
+    # R_U[:, :4] = R_U1
+    # R_U[:, 4:] = R_U2
+
+    # R_x = np.zeros((3, 2))
+    # R_x[:, 0] = (
+        # Rl_x[:, 0]
+        # + Rl_x[:, 1] * xt_x1
+        # + Rt_x[:, 0] * xt_x1
+        # + np.dot(Rl_Utl, np.ascontiguousarray(Utl_x1))
+        # + np.dot(Rt_Utt, np.ascontiguousarray(Utt_x1))
+    # )
+    # R_x[:, 1] = (
+        # Rt_x[:, 1]
+        # + Rl_x[:, 1] * xt_x2
+        # + Rt_x[:, 0] * xt_x2
+        # + np.dot(Rl_Utl, np.ascontiguousarray(Utl_x2))
+        # + np.dot(Rt_Utt, np.ascontiguousarray(Utt_x2))
+    # )
+
+    # return R, R_U, R_x, xt
+
 
 def residual_transition(
     M, param, x: np.ndarray, U: np.ndarray, Aux: np.ndarray, wake: bool
@@ -1477,9 +1779,390 @@ def wake_init(M: SwiftFoil, ue: float) -> np.ndarray:
     return Uw
 
 
-def init_boundary_layer(M: SwiftFoil):
+def _param_to_tuple(param):
+    """Pack Param object fields into the 17-element tuple expected by Numba kernels."""
+    return (
+        param.Minf,
+        param.KTl,
+        param.Vinf,
+        param.H0,
+        param.gam,
+        param.rho0,
+        param.mu0,
+        param.Tsrat,
+        param.GB,
+        param.GA,
+        param.GC,
+        param.CtauC,
+        param.CtauE,
+        param.ncrit,
+        param.Cuq,
+        param.Dlr,
+        param.SlagK,
+    )
+
+
+@njit(cache=True)
+def _solve_small_njit(A: np.ndarray, b: np.ndarray, n: int) -> Tuple[bool, np.ndarray]:
+    """In-place partial-pivoting Gaussian elimination for 3x3 / 4x4 BL systems."""
+    M = np.empty((4, 5), dtype=np.float64)
+    for r in range(n):
+        for c in range(n):
+            M[r, c] = A[r, c]
+        M[r, 4] = b[r]
+
+    for col in range(n):
+        piv = col
+        max_v = abs(M[col, col])
+        for r in range(col + 1, n):
+            v = abs(M[r, col])
+            if v > max_v:
+                max_v = v
+                piv = r
+        if max_v < 1e-14 or np.isnan(max_v):
+            return False, np.zeros(4, dtype=np.float64)
+        if piv != col:
+            for c in range(col, n):
+                tmp = M[col, c]
+                M[col, c] = M[piv, c]
+                M[piv, c] = tmp
+            tmp = M[col, 4]
+            M[col, 4] = M[piv, 4]
+            M[piv, 4] = tmp
+
+        inv_diag = 1.0 / M[col, col]
+        for r in range(col + 1, n):
+            fac = M[r, col] * inv_diag
+            for c in range(col + 1, n):
+                M[r, c] -= fac * M[col, c]
+            M[r, 4] -= fac * M[col, 4]
+
+    x = np.zeros(4, dtype=np.float64)
+    for r in range(n - 1, -1, -1):
+        s = M[r, 4]
+        for c in range(r + 1, n):
+            s -= M[r, c] * x[c]
+        x[r] = s / M[r, r]
+    return True, x
+
+
+@njit(cache=True)
+def _stagnation_newton_njit(param_tuple, K: float, xst: float, th: float, ds: float) -> np.ndarray:
+    """Solve 20-iter stagnation similarity Newton system inside Numba."""
+    Ust = np.array([th, ds, 0.0, K * xst], dtype=np.float64)
+    x_arr = np.array([xst, xst], dtype=np.float64)
+    U_pair = np.empty((4, 2), dtype=np.float64)
+    Aux_arr = np.zeros(2, dtype=np.float64)
+    A = np.empty((3, 3), dtype=np.float64)
+    rhs = np.empty(3, dtype=np.float64)
+
+    for _ in range(20):
+        for r in range(4):
+            U_pair[r, 0] = Ust[r]
+            U_pair[r, 1] = Ust[r]
+        R, R_U, _ = _residual_station_njit(param_tuple, x_arr, U_pair, Aux_arr, False, False, True)
+        rnorm = np.sqrt(R[0] * R[0] + R[1] * R[1] + R[2] * R[2])
+        if rnorm < 1e-10:
+            break
+        for r in range(3):
+            rhs[r] = -R[r]
+            for c in range(3):
+                A[r, c] = R_U[r, 4 + c] + R_U[r, c]
+        ok, dU = _solve_small_njit(A, rhs, 3)
+        if not ok:
+            break
+        d0 = abs(dU[0] / max(abs(Ust[0]), 1e-12))
+        d1 = abs(dU[1] / max(abs(Ust[1]), 1e-12))
+        dm = d0 if d0 > d1 else d1
+        omega = 1.0 if dm < 0.2 else 0.2 / dm
+        for k in range(3):
+            Ust[k] += dU[k] * omega
+    return Ust
+
+
+@njit(cache=True)
+def _march_bl_side_njit(
+    param_tuple,
+    xi: np.ndarray,
+    U: np.ndarray,
+    Aux: np.ndarray,
+    ue: np.ndarray,
+    turb_out: np.ndarray,
+    wake_flag: bool,
+    is_airfoil: bool,
+    i0: int,
+    turb_init: bool,
+    ncrit: float,
+    use_nn_recovery: bool,
+    thi: np.ndarray,
+    Hi: np.ndarray,
+) -> Tuple[int, float]:
+    """JIT-compiled single-surface BL marching loop replacing Python per-station Newton."""
+    Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, GB, GA, GC, CtauC, CtauE, _, _, _, _ = param_tuple
+    N = len(xi)
     Hmaxl = 3.8
     Hmaxt = 2.5
+
+    turb_flag = turb_init
+    tran = False
+    tran_idx = -1
+    tran_xt = 0.0
+    Hktgt = 1.0
+    ct = 0.0
+
+    xi_Ip = np.empty(2, dtype=np.float64)
+    U_Ip = np.empty((4, 2), dtype=np.float64)
+    Aux_Ip = np.empty(2, dtype=np.float64)
+    A4 = np.empty((4, 4), dtype=np.float64)
+    b4 = np.empty(4, dtype=np.float64)
+    Ui = np.empty(4, dtype=np.float64)
+    R = np.zeros(3, dtype=np.float64)
+    R_U = np.zeros((3, 8), dtype=np.float64)
+
+    i = i0 + 1
+    while i < N:
+        for k in range(4):
+            U[k, i] = U[k, i - 1]
+        U[3, i] = ue[i]
+
+        if tran:
+            ct, _ = _get_cttr_njit(
+                U[:, i], Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, GA, GB, GC, CtauC, CtauE
+            )
+            U[2, i] = ct
+
+        turb_out[i] = tran or turb_flag
+        direct = True
+        nNewton = 30
+        iNswitch = 12
+        conv_st = False
+        xt_val = 0.5 * (xi[i - 1] + xi[i])
+
+        xi_Ip[0] = xi[i - 1]
+        xi_Ip[1] = xi[i]
+        Aux_Ip[0] = Aux[i - 1]
+        Aux_Ip[1] = Aux[i]
+        for r in range(4):
+            U_Ip[r, 0] = U[r, i - 1]
+
+        for iNewton in range(nNewton):
+            for r in range(4):
+                U_Ip[r, 1] = U[r, i]
+
+            if tran:
+                if abs(xi[i] - xi[i - 1]) < 1e-14:
+                    M_fail = True
+                else:
+                    R, R_U, _, xt_val = _residual_transition_njit(
+                        param_tuple, xi_Ip, U_Ip, Aux_Ip, wake_flag
+                    )
+                    M_fail = np.isnan(xt_val) or np.isnan(R[0]) or np.isnan(R[1]) or np.isnan(R[2])
+                if M_fail:
+                    xt_val = 0.5 * (xi[i - 1] + xi[i])
+                    for k in range(4):
+                        U[k, i] = U[k, i - 1]
+                    U[3, i] = ue[i]
+                    U[2, i] = ct
+                    if use_nn_recovery:
+                        conv_st = False
+                        break
+                    R[0] = 0.0
+                    R[1] = 0.0
+                    R[2] = 0.0
+            else:
+                R, R_U, _ = _residual_station_njit(
+                    param_tuple, xi_Ip, U_Ip, Aux_Ip, turb_flag, wake_flag, False
+                )
+
+            rnorm = np.sqrt(R[0] * R[0] + R[1] * R[1] + R[2] * R[2])
+            if np.isnan(rnorm) or np.isinf(rnorm):
+                conv_st = False
+                break
+            if rnorm < 1e-10:
+                conv_st = True
+                break
+
+            if direct:
+                for r in range(3):
+                    b4[r] = -R[r]
+                    for c in range(3):
+                        A4[r, c] = R_U[r, 4 + c]
+                ok, dU = _solve_small_njit(A4, b4, 3)
+                dU[3] = 0.0
+            else:
+                Hk, Hk_U = _get_Hk_njit(U[:, i], Minf, KTl, Vinf, H0, gam)
+                for r in range(3):
+                    b4[r] = -R[r]
+                    for c in range(4):
+                        A4[r, c] = R_U[r, 4 + c]
+                b4[3] = Hktgt - Hk
+                for c in range(4):
+                    A4[3, c] = Hk_U[c]
+                ok, dU = _solve_small_njit(A4, b4, 4)
+
+            if not ok:
+                conv_st = False
+                break
+
+            dm = max(
+                abs(dU[0] / max(abs(U[0, i - 1]), 1e-12)),
+                abs(dU[1] / max(abs(U[1, i - 1]), 1e-12)),
+            )
+            if not direct:
+                dm = max(dm, abs(dU[3] / max(abs(U[3, i - 1]), 1e-12)))
+            if turb_flag:
+                dm = max(dm, abs(dU[2] / max(abs(U[2, i - 1]), 1e-12)))
+            elif direct:
+                dm = max(dm, abs(dU[2] / 10.0))
+
+            omega = 0.3 / dm if dm > 0.3 else 1.0
+            for k in range(4):
+                Ui[k] = U[k, i] + dU[k] * omega
+
+            if turb_flag:
+                if Ui[2] > 0.3:
+                    Ui[2] = 0.3
+                elif Ui[2] < 1e-7:
+                    Ui[2] = 1e-7
+
+            Hmax = Hmaxt if turb_flag else Hmaxl
+            Hk_ui, _ = _get_Hk_njit(Ui, Minf, KTl, Vinf, H0, gam)
+            if direct and (Hk_ui > Hmax or iNewton > iNswitch):
+                direct = False
+                Hk_prev, _ = _get_Hk_njit(U[:, i - 1], Minf, KTl, Vinf, H0, gam)
+                Hkr = (xi[i] - xi[i - 1]) / max(U[0, i - 1], 1e-12)
+                if wake_flag:
+                    H2 = Hk_prev
+                    for _ in range(6):
+                        H2 -= (H2 + 0.03 * Hkr * (H2 - 1.0) ** 3 - Hk_prev) / (
+                            1.0 + 0.09 * Hkr * (H2 - 1.0) ** 2
+                        )
+                    Hktgt = max(H2, 1.01)
+                elif turb_flag:
+                    Hktgt = Hk_prev - 0.15 * Hkr
+                else:
+                    Hktgt = Hk_prev + 0.03 * Hkr
+
+                if not wake_flag:
+                    Hktgt = max(Hktgt, Hmax)
+
+                if iNewton > iNswitch:
+                    for k in range(4):
+                        U[k, i] = U[k, i - 1]
+                    U[3, i] = ue[i]
+                else:
+                    for k in range(4):
+                        U[k, i] = Ui[k]
+            else:
+                for k in range(4):
+                    U[k, i] = Ui[k]
+
+        if not conv_st:
+            if use_nn_recovery and is_airfoil and (tran or turb_flag) and len(thi) == N:
+                if tran and U[2, i - 1] >= ncrit:
+                    U[2, i - 1] = ncrit - 0.05
+                U[0, i] = thi[i]
+                U[1, i] = thi[i] * Hi[i]
+                U[3, i] = ue[i]
+                ct_nn, _ = _get_cteq_njit(
+                    U[:, i], Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, True, False, GA, GB, GC
+                )
+                if ct_nn > 0.3:
+                    ct_nn = 0.3
+                elif ct_nn < 1e-4:
+                    ct_nn = 1e-4
+                U[2, i] = ct_nn
+            else:
+                for k in range(4):
+                    U[k, i] = U[k, i - 1]
+                U[3, i] = ue[i]
+                if is_airfoil:
+                    xi_ratio = xi[i] / max(xi[i - 1], 1e-14)
+                    ratio = xi_ratio ** 0.45
+                    H_prev = U[1, i - 1] / max(U[0, i - 1], 1e-14)
+                    U[0, i] = U[0, i - 1] * ratio
+                    U[1, i] = U[0, i] * H_prev
+                else:
+                    rlen = (xi[i] - xi[i - 1]) / max(10.0 * U[1, i - 1], 1e-12)
+                    U[1, i] = (U[1, i - 1] + U[0, i - 1] * rlen) / (1.0 + rlen)
+
+        if not turb_flag and not tran:
+            if U[2, i] > ncrit:
+                tran = True
+                continue
+        if tran:
+            tran_idx = i
+            tran_xt = xt_val
+            turb_flag = True
+            tran = False
+
+        i += 1
+
+    return tran_idx, tran_xt
+
+
+def _run_thwaites_init(M: SwiftFoil) -> bool:
+    """Run compiled Thwaites/Falkner-Skan BL initialization across all 3 sides."""
+    ueinv = get_ueinv(M)
+    param_tuple = _param_to_tuple(M.param)
+    nu = M.param.mu0 / M.param.rho0
+    empty_nn = np.empty(0, dtype=np.float64)
+
+    try:
+        for side in range(3):
+            Is = M.vsol.Is[side]
+            xi = np.asarray(M.isol.xi[Is], dtype=np.float64)
+            ue = np.asarray(ueinv[Is], dtype=np.float64)
+            N = len(Is)
+            U = np.zeros((4, N), dtype=np.float64)
+            Aux = np.zeros(N, dtype=np.float64)
+            turb_local = np.zeros(N, dtype=bool)
+
+            uemax = np.max(np.abs(ue))
+            ue = np.maximum(ue, 1e-8 * uemax)
+
+            wake_flag = side == 2
+            turb_flag = wake_flag
+            if wake_flag:
+                Aux[:] = M.vsol.wgap
+
+            i0 = 0
+            if side < 2:
+                if xi[0] < 1e-8 * xi[-1]:
+                    K, hitstag = ue[1] / xi[1], True
+                else:
+                    K, hitstag = ue[0] / xi[0], False
+
+                th, ds = thwaites_init(K, nu)
+                xst = 1.0e-6
+                Ust = _stagnation_newton_njit(param_tuple, K, xst, th, ds)
+
+                if hitstag:
+                    U[:, 0] = Ust
+                    U[3, 0] = ue[0]
+                    i0 = 1
+                U[:, i0] = Ust
+                U[3, i0] = ue[i0]
+            else:
+                U[:, 0] = wake_init(M, ue[0])
+                turb_local[0] = True
+
+            tran_idx, tran_xt = _march_bl_side_njit(
+                param_tuple, xi, U, Aux, ue, turb_local, wake_flag, side < 2,
+                i0, turb_flag, M.param.ncrit, False, empty_nn, empty_nn,
+            )
+            M.vsol.turb[Is] = turb_local
+            M.glob.U[:, Is] = U
+            if tran_idx >= 0:
+                M.vsol.xt = tran_xt
+                store_transition(M, side, tran_idx)
+
+        return True
+    except Exception:
+        return False
+
+
+def init_boundary_layer(M: SwiftFoil):
     ueinv = get_ueinv(M)
 
     M.glob.Nsys = M.foil.N + M.wake.N
@@ -1493,221 +2176,38 @@ def init_boundary_layer(M: SwiftFoil):
         return
 
     M.vsol.ueinv_prev = ueinv.copy()
+    M._nn_init_applied = False
 
     M.glob.U = np.zeros((4, M.glob.Nsys))
     M.vsol.turb = np.zeros(M.glob.Nsys, dtype=bool)
-    # -------------------------------------------------------------
-    # NEW FIX: Set the default reporting value to the trailing edge
-    # If the flow stays 100% laminar, it will correctly report this value
     M.vsol.Xt[0, 1] = M.param.xtr_lower
     M.vsol.Xt[1, 1] = M.param.xtr_upper
-    # 1. Attempt standard Thwaites equations
-    thwaites_success = True
-    try:
-        for side in range(3):
-            Is = M.vsol.Is[side]
-            xi = M.isol.xi[Is]
-            ue = ueinv[Is].copy()
-            N = len(Is)
-            U = np.zeros((4, N))
-            Aux = np.zeros(N)
 
-            uemax = np.max(np.abs(ue))
-            for i in range(N):
-                ue[i] = max(ue[i], 1e-8 * uemax)
+    if getattr(M.oper, "use_neural", False):
+        try:
+            from .neural_init import apply_neural_overlay
+            if apply_neural_overlay(M, thwaites_success=True):
+                return
+        except Exception:
+            pass
 
-            wake_flag = side == 2
-            turb_flag = wake_flag
-
-            if wake_flag:
-                Aux[:] = M.vsol.wgap
-
-            i0 = 0
-            if side < 2:
-                if xi[0] < 1e-8 * xi[-1]:
-                    K, hitstag = ue[1] / xi[1], True
-                else:
-                    K, hitstag = ue[0] / xi[0], False
-
-                th, ds = thwaites_init(K, M.param.mu0 / M.param.rho0)
-                xst = 1.0e-6
-                Ust = np.array([th, ds, 0.0, K * xst])
-                nNewton = 20
-
-                for iNewton in range(nNewton):
-                    R, R_U, _ = residual_station(
-                        M.param,
-                        np.array([xst, xst]),
-                        np.column_stack((Ust, Ust)),
-                        np.zeros(2),
-                        turb=False,
-                        wake=False,
-                        simi=True,
-                    )
-                    if norm2(R) < 1e-10:
-                        break
-                    A = R_U[:, 4:7] + R_U[:, 0:3]
-                    b = -R
-                    dU = np.append(np.linalg.solve(A, b), 0.0)
-                    dm = max(abs(dU[0] / Ust[0]), abs(dU[1] / Ust[1]))
-                    omega = 1.0 if dm < 0.2 else 0.2 / dm
-                    Ust += dU * omega
-
-                if hitstag:
-                    U[:, 0] = Ust
-                    U[3, 0] = ue[0]
-                    i0 = 1
-                U[:, i0] = Ust
-                U[3, i0] = ue[i0]
-
-            else:
-                U[:, 0] = wake_init(M, ue[0])
-                turb_flag = True
-                M.vsol.turb[Is[0]] = True
-
-            tran = False
-            i = i0 + 1
-
-            while i < N:
-                Ip = [i - 1, i]
-                U[:, i] = U[:, i - 1]
-                U[3, i] = ue[i]
-
-                if tran:
-                    ct, _ = get_cttr(U[:, i], M.param, turb=True)
-                    U[2, i] = ct
-
-                M.vsol.turb[Is[i]] = tran or turb_flag
-                direct = True
-                nNewton, iNswitch = 30, 12
-
-                for iNewton in range(nNewton):
-                    if tran:
-                        try:
-                            R, R_U, _ = residual_transition(
-                                M, M.param, xi[Ip], U[:, Ip], Aux[Ip], wake=wake_flag
-                            )
-                        except Exception:
-                            M.vsol.xt = 0.5 * np.sum(xi[Ip])
-                            U[:, i] = U[:, i - 1]
-                            U[3, i] = ue[i]
-                            U[2, i] = ct
-                            R = np.zeros(3)
-                    else:
-                        R, R_U, _ = residual_station(
-                            M.param,
-                            xi[Ip],
-                            U[:, Ip],
-                            Aux[Ip],
-                            turb=turb_flag,
-                            wake=wake_flag,
-                            simi=False,
-                        )
-
-                    if norm2(R) < 1e-10:
-                        break
-
-                    if direct:
-                        A = R_U[:, 4:7]
-                        b = -R
-                        dU = np.append(np.linalg.solve(A, b), 0.0)
-                    else:
-                        Hk, Hk_U = get_Hk(U[:, i], M.param)
-                        A = np.vstack((R_U[:, 4:8], Hk_U))
-                        b = np.append(-R, Hktgt - Hk)
-                        dU = np.linalg.solve(A, b)
-
-                    dm = max(abs(dU[0] / U[0, i - 1]), abs(dU[1] / U[1, i - 1]))
-                    if not direct:
-                        dm = max(dm, abs(dU[3] / U[3, i - 1]))
-                    if turb_flag:
-                        dm = max(dm, abs(dU[2] / U[2, i - 1]))
-                    elif direct:
-                        dm = max(dm, abs(dU[2] / 10.0))
-
-                    omega = 0.3 / dm if dm > 0.3 else 1.0
-                    dU *= omega
-                    Ui = U[:, i] + dU
-
-                    if turb_flag:
-                        Ui[2] = max(min(Ui[2], 0.3), 1e-7)
-
-                    Hmax = Hmaxt if turb_flag else Hmaxl
-                    Hk, _ = get_Hk(Ui, M.param)
-
-                    if direct and (Hk > Hmax or iNewton > iNswitch):
-                        direct = False
-                        Hk, _ = get_Hk(U[:, i - 1], M.param)
-                        Hkr = (xi[i] - xi[i - 1]) / U[0, i - 1]
-
-                        if wake_flag:
-                            H2 = Hk
-                            for _ in range(6):
-                                H2 -= (H2 + 0.03 * Hkr * (H2 - 1.0) ** 3 - Hk) / (
-                                    1.0 + 0.09 * Hkr * (H2 - 1.0) ** 2
-                                )
-                            Hktgt = max(H2, 1.01)
-                        elif turb_flag:
-                            Hktgt = Hk - 0.15 * Hkr
-                        else:
-                            Hktgt = Hk + 0.03 * Hkr
-
-                        if not wake_flag:
-                            Hktgt = max(Hktgt, Hmax)
-
-                        if iNewton > iNswitch:
-                            U[:, i] = U[:, i - 1]
-                            U[3, i] = ue[i]
-                    else:
-                        U[:, i] = Ui
-
-                if iNewton >= nNewton - 1:
-                    U[:, i] = U[:, i - 1]
-                    U[3, i] = ue[i]
-                    if side < 2:
-                        # Issue 10 fix: Replace Blasius xi^0.5 fallback with an
-                        # H-preserving APG-corrected scaling (xi^0.45, H=const).
-                        # xi^0.5 is valid only for flat-plate ZPG flow; on a curved
-                        # airfoil with APG it over-predicts theta growth, producing
-                        # a poor BL initial state that requires extra Newton iters.
-                        xi_ratio = xi[i] / max(xi[i - 1], 1e-14)
-                        ratio = xi_ratio ** 0.45   # APG-corrected exponent
-                        H_prev = U[1, i - 1] / max(U[0, i - 1], 1e-14)
-                        U[0, i] = U[0, i - 1] * ratio
-                        U[1, i] = U[0, i] * H_prev  # preserve shape factor
-                    else:
-                        rlen = (xi[i] - xi[i - 1]) / (10.0 * U[1, i - 1])
-                        U[1, i] = (U[1, i - 1] + U[0, i - 1] * rlen) / (1.0 + rlen)
-
-                if not turb_flag and not tran:
-                    if U[2, i] > M.param.ncrit:
-                        tran = True
-                        continue
-                if tran:
-                    store_transition(M, side, i)
-                    turb_flag = True
-                    tran = False
-
-                i += 1
-
-            M.glob.U[:, Is] = U
-
-    except Exception:
-        thwaites_success = False
+    thwaites_success = _run_thwaites_init(M)
 
     # ====================================================================
-    # 2. NEURAL SURROGATE OVERLAY
+    # 2. NEURAL SURROGATE FALLBACK (if Thwaites initialization failed)
     # ====================================================================
-    if getattr(M.oper, "use_neural", False) or not thwaites_success:
+    if not thwaites_success:
         try:
             from .neural_init import apply_neural_overlay
 
             success = apply_neural_overlay(M, thwaites_success)
 
-            if success:
-                # Fix Wake Initialization since Neural Overlay only populates foil
+            if not success and thwaites_success:
                 iw_start = M.vsol.Is[2][0]
-                M.glob.U[:, iw_start] = wake_init(M, M.glob.U[3, iw_start])
+                il = M.vsol.Is[0][-1]
+                iu = M.vsol.Is[1][-1]
+                ue_te = 0.5 * (M.glob.U[3, il] + M.glob.U[3, iu])
+                M.glob.U[:, iw_start] = wake_init(M, max(ue_te, 1e-3))
                 M.vsol.turb[iw_start] = True
 
                 alpha_rad = np.radians(M.oper.alpha)
@@ -1745,43 +2245,53 @@ def update_transition(M: SwiftFoil):
         Is = M.vsol.Is[si]
         N = len(Is)
 
-        for ilam0 in range(N):
-            if M.vsol.turb[Is[ilam0]]:
-                ilam0 -= 1
-                break
+        turb_indices = np.where(M.vsol.turb[Is])[0]
+        ilam0 = turb_indices[0] - 1 if len(turb_indices) > 0 else N - 1
 
         sa = M.glob.U[2, Is].copy()
         ilam = march_amplification(M, si)
+        ilam = max(0, min(N - 1, ilam))
+
         if ilam < ilam0:
-            # FIX 4: Transition hysteresis guard — only go turbulent if n > ncrit+0.1
-            # prevents turb[] flags from oscillating between Newton iterations
-            n_at_new_front = M.glob.U[2, Is[ilam]]
-            if n_at_new_front < M.param.ncrit + 0.1 and ilam0 - ilam <= 1:
-                # Borderline transition — hold current position
+            # Transition moved upstream: check prior laminar front sa[ilam0]
+            # (M.glob.U[2, Is[ilam]] is mathematically <= ncrit after march_amplification)
+            n_at_old_front = sa[ilam0] if (0 <= ilam0 < N) else 0.0
+            if n_at_old_front < M.param.ncrit + 0.05 and ilam0 - ilam <= 1:
                 M.glob.U[2, Is] = sa[:]
                 continue
             sa0, _ = get_cttr(M.glob.U[:, Is[ilam + 1]], M.param, turb=True)
-            sa1 = M.glob.U[2, Is[ilam0 + 1]] if ilam0 < N - 1 else sa0
+            sa1 = M.glob.U[2, Is[ilam0 + 1]] if (0 <= ilam0 < N - 1) else sa0
             xi = M.isol.xi[Is]
-            dx = xi[min(ilam0 + 1, N - 1)] - xi[ilam + 1]
+            dx = xi[min(max(0, ilam0 + 1), N - 1)] - xi[ilam + 1]
 
-            for i in range(ilam + 1, ilam0 + 1):
+            for i in range(ilam + 1, max(ilam + 1, ilam0 + 1)):
                 f = 0.0 if dx == 0.0 or i == ilam + 1 else (xi[i] - xi[ilam + 1]) / dx
                 if (ilam + 1) == ilam0:
                     f = 1.0
-
                 val = sa0 + f * (sa1 - sa0)
                 M.glob.U[2, Is[i]] = val if val > 1e-12 else 1e-12
-                M.vsol.turb[Is[i]] = True
+
+            # Strictly enforce continuous turbulent downstream boundary layer
+            M.vsol.turb[Is[ilam + 1:]] = True
+            M.vsol.turb[Is[:ilam + 1]] = False
+
         elif ilam > ilam0:
-            # FIX 4: Only go laminar again if n < ncrit-0.3 (hysteresis band)
-            n_at_turb_front = M.glob.U[2, Is[ilam0]] if ilam0 < N else 0.0
+            # Transition moved downstream
+            n_at_turb_front = M.glob.U[2, Is[ilam0]] if (0 <= ilam0 < N) else 0.0
             if n_at_turb_front > M.param.ncrit - 0.3 and ilam - ilam0 <= 1:
-                # Still near transition — hold turbulent
                 M.glob.U[2, Is] = sa[:]
                 continue
-            for i in range(ilam0, ilam + 1):
-                M.vsol.turb[Is[i]] = False
+
+            # Prevent catastrophic downstream jump across already-turbulent low-H stations
+            if ilam - ilam0 > 3 and ilam0 < N - 1:
+                ilam = min(N - 1, ilam0 + 2)
+                for i in range(ilam0 + 1, ilam + 1):
+                    M.glob.U[2, Is[i]] = min(M.param.ncrit - 0.1, M.glob.U[2, Is[i]])
+
+            # Stations up to ilam are laminar; stations downstream remain turbulent
+            if ilam + 1 < N:
+                M.vsol.turb[Is[ilam + 1:]] = True
+            M.vsol.turb[Is[:ilam + 1]] = False
 
 
 

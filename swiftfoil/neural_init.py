@@ -1,242 +1,492 @@
 """
 ==============================================================================
 FILE: neural_init.py
-DESCRIPTION: Vectorized Neural Network Initializer with Exact Normalization.
-             Matches AeroSandbox Moment Correction and Preprocessing exactly.
+PROJECT: SwiftFoil Aerodynamic Solver
+EDITION: SwiftFoil Master Neural Initializer v3.0 (AeroMoE_Net Integration)
+
+DESCRIPTION:
+    Integrates the trained AeroMoE_Net Pure-NumPy inference engine
+    (``../AeroMoE_Net/swiftfoil_super_engine_np.py``) and updated model weights
+    in ``../AeroMoE_Net/Models/`` directly into the SwiftFoil coupled IBL solver.
+
+    Zero PyTorch dependency — pure NumPy/SciPy forward pass with:
+      - Two-stage orthogonal CST(8,8) fitting (weights_lower + weights_upper)
+      - Three-regime camber-canonical symmetry involution
+      - Supports tiers: '128', '256', '512', 'ensemble' (default: '512')
+      - Supports variants: 'swa' (default, Nov-21 SWA weights) or 'npz'
+
+INTEGRATION MODES:
+    1. INITIALIZER FALLBACK (Phase 2): Uses neural displacement thickness
+       delta* to compute the viscous-decambered edge velocity Ue_bal and
+       updated stagnation point via transpiration coupling, marches the laminar
+       and wake boundary layers on Ue_bal, and uses neural turbulent states
+       (theta, H, Ctau_eq) wherever transition/separation marching stalls.
+    2. PURE-NEURAL FALLBACK: Supplies aerodynamic forces (CL, CD, Cdf, Cdp,
+       CM, Xtr) directly for deeply stalled / intractable flight regimes.
 ==============================================================================
 """
 
-import os
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+
 import numpy as np
 from scipy.interpolate import PchipInterpolator
-from .cst_engine import CST_Engine
-from .boundary_layer import get_cteq
-from scipy.sparse import eye, diags
-from scipy.sparse.linalg import spsolve
 
 # ----------------------------------------------------------------------------
-# GLOBAL CACHE (Prevents loading the Neural Network from disk every iteration)
+# LOCATE AeroMoE_Net & Models/
 # ----------------------------------------------------------------------------
-_BASE_DIR = os.path.dirname(__file__)
-_WEIGHT_PATH = os.path.join(_BASE_DIR, "intt2.npz")
-_DIST_PATH = os.path.join(_BASE_DIR, "sc_in_dis.npz")
+_PKG_DIR = Path(__file__).resolve().parent
+_CANDIDATE_NEURAL_DIRS = [
+    _PKG_DIR.parent / "AeroMoE_Net",
+    Path("../AeroMoE_Net"),
+    Path("AeroMoE_Net"),
+]
 
-_NN_LOADED = False
-_NN_PARAMS = []
-_DIST_PARAMS = {}
+Neural_DIR: Path = next(
+    (p.resolve() for p in _CANDIDATE_NEURAL_DIRS if (p / "swiftfoil_super_engine_np.py").exists()),
+    (_PKG_DIR.parent / "AeroMoE_Net").resolve(),
+)
+MODELS_DIR: Path = Neural_DIR / "Models"
+if not MODELS_DIR.exists():
+    MODELS_DIR = Neural_DIR
+
+# Import AeroMoE_Net/swiftfoil_super_engine_np.py cleanly without polluting globals
+_SUPER_ENGINE_PATH = Neural_DIR / "swiftfoil_super_engine_np.py"
+if not _SUPER_ENGINE_PATH.exists():
+    raise FileNotFoundError(
+        f"Cannot find AeroMoE_Net inference engine at '{_SUPER_ENGINE_PATH}'."
+    )
+
+_spec = importlib.util.spec_from_file_location("_aeromoe_super_engine_np", str(_SUPER_ENGINE_PATH))
+_aeromoe_mod = importlib.util.module_from_spec(_spec)
+sys.modules.setdefault("_aeromoe_super_engine_np", _aeromoe_mod)
+_spec.loader.exec_module(_aeromoe_mod)
+
+CST_Engine = _aeromoe_mod.CST_Engine
+SwiftFoilSuperPredictorNP = _aeromoe_mod.SwiftFoilSuperPredictorNP
+
+__all__ = [
+    "Neural_DIR",
+    "MODELS_DIR",
+    "CST_Engine",
+    "run_neural_inference",
+    "apply_neural_overlay",
+    "set_model_tier",
+    "get_model_tier",
+    "set_model_variant",
+    "get_model_variant",
+]
+
+# ----------------------------------------------------------------------------
+# MODULE-LEVEL PREDICTOR CACHE
+# ----------------------------------------------------------------------------
+_MODEL_TIER: str = "512"
+_MODEL_VARIANT: str = "swa"
+_PREDICTOR_CACHE: Dict[Tuple[str, str], object] = {}
+_LAST_DNA_CACHE: Optional[Tuple[np.ndarray, np.ndarray, dict]] = None
 
 
-def _load_nn():
-    global _NN_LOADED, _NN_PARAMS, _DIST_PARAMS
-    if _NN_LOADED:
-        return
-    if not os.path.exists(_WEIGHT_PATH) or not os.path.exists(_DIST_PATH):
-        raise FileNotFoundError("Neural weights missing (intt2.npz or sc_in_dis.npz).")
-    raw_nn = dict(np.load(_WEIGHT_PATH))
-    _DIST_PARAMS = dict(np.load(_DIST_PATH))
-    layer_indices = sorted(list(set([int(key.split(".")[1]) for key in raw_nn.keys()])))
-    for i in layer_indices:
-        _NN_PARAMS.append(
-            (raw_nn[f"net.{i}.weight"], raw_nn[f"net.{i}.bias"].reshape(-1, 1))
+def set_model_tier(tier: str):
+    """Select active model tier: '128', '256', '512', or 'ensemble'."""
+    global _MODEL_TIER
+    tier_str = str(tier).strip().lower()
+    assert tier_str in ("128", "256", "512", "ensemble"), (
+        f"Invalid tier '{tier}'. Must be '128', '256', '512', or 'ensemble'."
+    )
+    _MODEL_TIER = tier_str
+
+
+def get_model_tier() -> str:
+    """Return currently selected model tier ('128', '256', '512', or 'ensemble')."""
+    return _MODEL_TIER
+
+
+def set_model_variant(variant: str):
+    """Select active checkpoint variant: 'swa' (default) or 'npz'/'best'."""
+    global _MODEL_VARIANT
+    v = str(variant).strip().lower()
+    assert v in ("swa", "npz", "best"), f"Invalid variant '{variant}'. Must be 'swa', 'npz', or 'best'."
+    _MODEL_VARIANT = v
+
+
+def get_model_variant() -> str:
+    """Return currently selected model variant."""
+    return _MODEL_VARIANT
+
+
+def _get_predictor():
+    """Return cached SwiftFoilSuperPredictorNP loaded from AeroMoE_Net/Models."""
+    key = (_MODEL_TIER, _MODEL_VARIANT)
+    if key not in _PREDICTOR_CACHE:
+        model_arg = _MODEL_TIER if _MODEL_TIER == "ensemble" else int(_MODEL_TIER)
+        _PREDICTOR_CACHE[key] = SwiftFoilSuperPredictorNP(
+            model_type=model_arg,
+            variant=_MODEL_VARIANT,
+            models_dir=str(MODELS_DIR),
         )
-    _NN_LOADED = True
+    return _PREDICTOR_CACHE[key]
 
 
-def evaluate_mlp(X):
-    """Highly optimized Neural Network evaluator. Uses in-place memory operations."""
-    X = X.T
-    for i, (w, b) in enumerate(_NN_PARAMS):
-        X = np.dot(w, X) + b
-        if i < len(_NN_PARAMS) - 1:
-            # Swish Activation: x * sigmoid(x) -> x / (1 + exp(-x))
-            X *= 1.0 / (1.0 + np.exp(np.clip(-X, -700, 700)))
-    return X.T
-
-
+# ----------------------------------------------------------------------------
+# PUBLIC INFERENCE INTERFACE
+# ----------------------------------------------------------------------------
 def run_neural_inference(
     alpha,
-    Re,
-    Ncrit,
-    xtr_upper,
-    xtr_lower,
-    x_coords,
-    y_coords,
-    force_fallback=False,
-    cst_w_cache=None,
+    Re: float,
+    Mach: float,
+    Ncrit: float,
+    xtr_upper: float,
+    xtr_lower: float,
+    x_coords: np.ndarray,
+    y_coords: np.ndarray,
+    force_fallback: bool = False,
+    cst_w_cache: Optional[dict] = None,
+    _geo_cache: Optional[dict] = None,
 ):
-    """Executes the NeuralFoil MLP forward pass with Vectorized Batching."""
-    _load_nn()
-    alpha_vec = np.atleast_1d(alpha).astype(np.float64)
-    n_batch = len(alpha_vec)
+    """
+    Run fast Pure-NumPy neural inference using AeroMoE_Net (SwiftFoilSuperPredictorNP).
+    Supports both scalar alpha and 1D array/list of alphas (batch processing).
 
-    # 1. NORMALIZE AIRFOIL (Match AeroSandbox EXACTLY)
-    if cst_w_cache is not None:
-        cst_w = cst_w_cache["cst_w"]
-        rot_ang_deg = cst_w_cache["rot_ang_deg"]
-        scale_fac = cst_w_cache["scale_fac"]
-        x_le = cst_w_cache.get("x_le", 0.0)
-        y_le = cst_w_cache.get("y_le", 0.0)
-        rot_ang_rad = np.radians(rot_ang_deg)
-    else:
-        x_te_orig, y_te_orig = (
-            (x_coords[0] + x_coords[-1]) / 2.0,
-            (y_coords[0] + y_coords[-1]) / 2.0,
-        )
-        distances = np.sqrt((x_coords - x_te_orig) ** 2 + (y_coords - y_te_orig) ** 2)
-        le_idx = np.argmax(distances)
-        x_le, y_le = x_coords[le_idx], y_coords[le_idx]
-        scale_fac = 1.0 / distances[le_idx]
+    Returns
+    -------
+    dict with keys:
+        CL, CD, CM, Cdf, Cdp, xtr_upper, xtr_lower,
+        th_up, H_up, ue_up, th_lo, H_lo, ue_lo, xn
+    or None if out of domain and not force_fallback.
+    """
+    alphas_arr = np.atleast_1d(np.asarray(alpha, dtype=np.float64))
+    if not force_fallback:
+        if np.any(np.abs(alphas_arr) > 25.0) or Re < 8e3 or Re > 3.5e7 or Mach > 0.80:
+            return None
 
-        x_scaled, y_scaled = (
-            (x_coords - x_le) * scale_fac,
-            (y_coords - y_le) * scale_fac,
-        )
-        x_te_new, y_te_new = (
-            (x_scaled[0] + x_scaled[-1]) / 2.0,
-            (y_scaled[0] + y_scaled[-1]) / 2.0,
-        )
-        rot_ang_rad = -np.arctan2(y_te_new, x_te_new)
-        rot_ang_deg = np.degrees(rot_ang_rad)
+    xtr_up = float(xtr_upper) if 0.0 <= float(xtr_upper) <= 1.0 else 1.0
+    xtr_lo = float(xtr_lower) if 0.0 <= float(xtr_lower) <= 1.0 else 1.0
 
-        engine = CST_Engine(8, 8)
-        cos_r, sin_r = np.cos(rot_ang_rad), np.sin(rot_ang_rad)
-        xn, yn = (
-            x_scaled * cos_r - y_scaled * sin_r,
-            x_scaled * sin_r + y_scaled * cos_r,
-        )
-        cst_w = engine.fit_airfoil(xn, yn)
+    global _LAST_DNA_CACHE
+    x_arr = np.asarray(x_coords, dtype=np.float64)
+    y_arr = np.asarray(y_coords, dtype=np.float64)
 
-    effective_alpha = (alpha_vec + rot_ang_deg + 180) % 360 - 180
-    alpha_rad = np.radians(effective_alpha)
-    Re_safe = max(Re * scale_fac, 1e4)
+    cached_dna = None
+    if _geo_cache is not None:
+        cached_entry = _geo_cache.get("_aeromoe_dna")
+        if cached_entry is not None:
+            cx, cy, cdna = cached_entry
+            if cx.shape == x_arr.shape and np.array_equal(cx, x_arr) and np.array_equal(cy, y_arr):
+                cached_dna = cdna
+    elif _LAST_DNA_CACHE is not None:
+        cx, cy, cdna = _LAST_DNA_CACHE
+        if cx.shape == x_arr.shape and np.array_equal(cx, x_arr) and np.array_equal(cy, y_arr):
+            cached_dna = cdna
 
-    x_input = np.empty((n_batch, 25), dtype=np.float64)
-    x_input[:, :8], x_input[:, 8:16] = cst_w["weights_top"], cst_w["weights_bot"]
-    x_input[:, 16], x_input[:, 17] = (
-        cst_w["leading_edge_weight"],
-        cst_w["TE_thickness"] * 50.0,
+    coords = np.vstack((x_arr, y_arr)) if cached_dna is None else None
+    if cached_dna is None:
+        cached_dna = _aeromoe_mod.extract_airfoil_dna(coords=coords)
+        entry = (x_arr.copy(), y_arr.copy(), cached_dna)
+        if _geo_cache is not None:
+            _geo_cache["_aeromoe_dna"] = entry
+        _LAST_DNA_CACHE = entry
+
+    predictor = _get_predictor()
+    res = predictor.solve(
+        alpha=alphas_arr,
+        Re=float(Re),
+        Mach=max(0.0, float(Mach)),
+        Ncrit=float(Ncrit),
+        xtr_up=xtr_up,
+        xtr_lo=xtr_lo,
+        coords=coords,
+        enforce_symmetry=True,
+        include_360_deg_effects=True,
+        include_transonic_wave_drag=True,
+        dna=cached_dna,
     )
-    x_input[:, 18], x_input[:, 19], x_input[:, 20] = (
-        np.sin(2 * alpha_rad),
-        np.cos(alpha_rad),
-        1.0 - np.cos(alpha_rad) ** 2,
-    )
-    x_input[:, 21], x_input[:, 22] = (np.log(Re_safe) - 12.5) / 3.5, (Ncrit - 9.0) / 4.5
-    x_input[:, 23], x_input[:, 24] = xtr_upper, xtr_lower
 
-    mean, inv_cov = (
-        _DIST_PARAMS["mean_inputs_scaled"].reshape(1, -1),
-        _DIST_PARAMS["inv_cov_inputs_scaled"],
-    )
-    # Fast vectorized Mahalanobis distance
-    sq_mah_dist = np.sum(np.dot(x_input - mean, inv_cov) * (x_input - mean), axis=1)
-    if np.any(sq_mah_dist > 80.0) and not force_fallback and n_batch == 1:
-        return None
-
-    # ---------------------------------------------------------
-    # 2. BATCHED NEURAL NETWORK PASS (Extreme Speed)
-    # We evaluate both Normal and Flipped states simultaneously
-    # ---------------------------------------------------------
-    x_flip = x_input.copy()
-    x_flip[:, :8], x_flip[:, 8:16] = x_input[:, 8:16] * -1, x_input[:, :8] * -1
-    x_flip[:, 16] *= -1
-    x_flip[:, 18] *= -1
-    x_flip[:, 23], x_flip[:, 24] = x_input[:, 24], x_input[:, 23]
-
-    # Stack into a single matrix (Shape: 2*N x 25)
-    X_batch = np.vstack((x_input, x_flip))
-    Y_batch = evaluate_mlp(X_batch)
-
-    # Split outputs back out
-    y = Y_batch[:n_batch]
-    y_flip = Y_batch[n_batch:]
-
-    y[:, 0] -= sq_mah_dist / 50.0
-    y_flip[:, 0] -= sq_mah_dist / 50.0
-
-    y_unflip = y_flip.copy()
-    y_unflip[:, 1] *= -1
-    y_unflip[:, 3] *= -1
-    y_unflip[:, 4], y_unflip[:, 5] = y_flip[:, 5], y_flip[:, 4]
-    y_unflip[:, 6:70], y_unflip[:, 102:166] = y_flip[:, 102:166], y_flip[:, 6:70]
-    y_unflip[:, 70:102], y_unflip[:, 166:198] = -y_flip[:, 166:198], -y_flip[:, 70:102]
-
-    yf = (y + y_unflip) / 2.0
-    CL, CD, CM = yf[:, 1] / 2.0, np.exp((yf[:, 2] - 2.0) * 2.0), yf[:, 3] / 20.0
-
-    # Moment Correction (Back to Original LE)
-    x_trans_qc = -x_le + 0.25 * (1.0 / scale_fac * np.cos(rot_ang_rad)) - 0.25
-    y_trans_qc = -y_le + 0.25 * (1.0 / scale_fac * np.sin(-rot_ang_rad))
-    CM += -CL * x_trans_qc + CD * y_trans_qc
-
-    ue_up, ue_lo = yf[:, 70:102], yf[:, 166:198]
-    
     return {
-        "CL": CL,
-        "CD": CD,
-        "CM": CM,
-        "xtr_upper": np.clip(yf[:, 4], 0, 1),
-        "xtr_lower": np.clip(yf[:, 5], 0, 1),
-        "th_up": ((10 ** yf[:, 6:38]) - 0.1) / (np.maximum(np.abs(ue_up), 1e-6) * Re_safe),
-        "H_up": 2.6 * np.exp(yf[:, 38:70]),
-        "ue_up": ue_up,
-        "th_lo": ((10 ** yf[:, 102:134]) - 0.1) / (np.maximum(np.abs(ue_lo), 1e-6) * Re_safe),
-        "H_lo": 2.6 * np.exp(yf[:, 134:166]),
-        "ue_lo": ue_lo,
+        "CL": np.atleast_1d(res["Cl"]).astype(np.float64),
+        "CD": np.atleast_1d(res["Cd"]).astype(np.float64),
+        "CM": np.atleast_1d(res["Cm"]).astype(np.float64),
+        "Cdf": np.atleast_1d(res["Cdf"]).astype(np.float64),
+        "Cdp": np.atleast_1d(res["Cdp"]).astype(np.float64),
+        "xtr_upper": np.atleast_1d(res["Xtr_up"]).astype(np.float64),
+        "xtr_lower": np.atleast_1d(res["Xtr_lo"]).astype(np.float64),
+        "th_up": np.atleast_2d(res["theta_upper"]).astype(np.float64),
+        "H_up": np.atleast_2d(res["H_upper"]).astype(np.float64),
+        "ue_up": np.atleast_2d(res["ue_upper"]).astype(np.float64),
+        "th_lo": np.atleast_2d(res["theta_lower"]).astype(np.float64),
+        "H_lo": np.atleast_2d(res["H_lower"]).astype(np.float64),
+        "ue_lo": np.atleast_2d(res["ue_lower"]).astype(np.float64),
+        "xn": np.asarray(res["x_c"], dtype=np.float64),
     }
 
 
-def apply_neural_overlay(M, thwaites_success=True, res=None, batch_idx=0):
-    from .inviscid import get_ueinv
+# ----------------------------------------------------------------------------
+# PHYSICS-CONSISTENT BOUNDARY LAYER OVERLAY FOR COUPLED NEWTON SOLVER
+# ----------------------------------------------------------------------------
+def _build_surface_interpolators(xn: np.ndarray, res: dict, batch_idx: int):
+    """Build (th_fn, H_fn, ue_fn) callable interpolators once per surface for reuse."""
+    sides = []
+    for side in range(2):
+        if side == 0:
+            th_n, H_n, ue_n = res["th_lo"][batch_idx], res["H_lo"][batch_idx], res["ue_lo"][batch_idx]
+        else:
+            th_n, H_n, ue_n = res["th_up"][batch_idx], res["H_up"][batch_idx], res["ue_up"][batch_idx]
+        try:
+            f_th = PchipInterpolator(xn, th_n, extrapolate=True)
+            f_H = PchipInterpolator(xn, H_n, extrapolate=True)
+            f_ue = PchipInterpolator(xn, ue_n, extrapolate=True)
+        except Exception:
+            f_th = lambda xs, y=th_n: np.interp(xs, xn, y)
+            f_H = lambda xs, y=H_n: np.interp(xs, xn, y)
+            f_ue = lambda xs, y=ue_n: np.interp(xs, xn, y)
+        sides.append((f_th, f_H, f_ue))
+    return sides
 
-    if res is None:
-        res = run_neural_inference(
-            M.oper.alpha,
-            M.oper.Re,
-            M.param.ncrit,
-            M.param.xtr_upper,
-            M.param.xtr_lower,
-            M.foil.x[0, :],
-            M.foil.x[1, :],
-            force_fallback=True,
-        )
-    
-    if res is None:
-        return False
-        
-    xn = (np.linspace(0, 1, 33)[1:] + np.linspace(0, 1, 33)[:-1]) / 2.0
+
+def _eval_surface_profiles(interp_sides, xs: np.ndarray, side: int):
+    """Evaluate cached surface interpolators on panel x-coordinates."""
+    f_th, f_H, f_ue = interp_sides[side]
+    return (
+        np.maximum(f_th(xs), 1e-7),
+        np.maximum(f_H(xs), 1.05),
+        np.maximum(np.abs(f_ue(xs)), 1e-3),
+    )
+
+
+def _interpolate_surface_profiles(xn: np.ndarray, res: dict, batch_idx: int, xs: np.ndarray, side: int):
+    """Interpolate AeroMoE_Net (theta, H, Ue) onto surface panel x-coordinates."""
+    return _eval_surface_profiles(_build_surface_interpolators(xn, res, batch_idx), xs, side)
+
+
+def _estimate_neural_dstar(M, interp_sides, Nsys: int) -> np.ndarray:
+    """Build displacement thickness estimate across airfoil + wake from neural predictions."""
+    ds_est = np.zeros(Nsys, dtype=np.float64)
     for side in range(2):
         Is = M.vsol.Is[side]
         xs = M.foil.x[0, Is]
-        
-        # Extract nodal values for the specific batch index
-        th_n = res["th_lo"][batch_idx] if side == 0 else res["th_up"][batch_idx]
-        H_n = res["H_lo"][batch_idx] if side == 0 else res["H_up"][batch_idx]
-        thi, Hi = (
-            PchipInterpolator(xn, th_n, extrapolate=True)(xs),
-            PchipInterpolator(xn, H_n, extrapolate=True)(xs),
-        )
+        f_th, f_H, _ = interp_sides[side]
+        thi = np.maximum(f_th(xs), 1e-7)
+        Hi = np.maximum(f_H(xs), 1.05)
+        le_idx = int(np.argmin(xs))
         for idx, sf_i in enumerate(Is):
-            th_nn, H_nn = max(thi[idx], 1e-8), max(Hi[idx], 1.05)
-            if thwaites_success and M.glob.U[0, sf_i] > 1e-8:
-                th_t, H_t = M.glob.U[0, sf_i], M.glob.U[1, sf_i] / M.glob.U[0, sf_i]
-                w = np.clip((H_t - 2.4) / 0.6, 0, 1) if xs[idx] > 0.05 else 0.0
-                M.glob.U[0, sf_i], M.glob.U[1, sf_i] = (
-                    (1 - w) * th_t + w * th_nn,
-                    (1 - w) * th_t * H_t + w * th_nn * H_nn,
-                )
-            else:
-                M.glob.U[0, sf_i], M.glob.U[1, sf_i] = th_nn, th_nn * H_nn
-            if M.vsol.turb[sf_i]:
-                ct, _ = get_cteq(M.glob.U[:, sf_i], M.param, True, False)
-                M.glob.U[2, sf_i] = max(ct, 1e-5)
+            ds_est[sf_i] = thi[idx] * Hi[idx] if idx >= le_idx else 2e-5
+
+    if len(M.vsol.Is) > 2 and len(M.vsol.Is[2]) > 0:
+        iw = M.vsol.Is[2]
+        il, iu = M.vsol.Is[0][-1], M.vsol.Is[1][-1]
+        ds_te = ds_est[il] + ds_est[iu]
+        ds_est[iw] = ds_te * np.exp(-2.0 * np.maximum(M.isol.xi[iw] - M.isol.xi[M.foil.N], 0.0))
+    return ds_est
+
+
+def _build_neural_ue_vector(M, interp_sides, Nsys: int, ueinv: np.ndarray, vinf_act: float) -> np.ndarray:
+    """Interpolate neural edge velocity onto all airfoil + wake stations."""
+    ue_nn = np.zeros(Nsys, dtype=np.float64)
+    for side in range(2):
+        Is = M.vsol.Is[side]
+        xs = M.foil.x[0, Is]
+        _, _, f_ue = interp_sides[side]
+        uei = np.maximum(np.abs(f_ue(xs)), 1e-3)
+        ue_nn[Is] = uei * vinf_act
+    if len(M.vsol.Is) > 2 and len(M.vsol.Is[2]) > 0:
+        iw = M.vsol.Is[2]
+        ue_nn[iw] = np.maximum(ueinv[iw], 0.5 * vinf_act)
+    return ue_nn
+
+
+def _solve_safe_transpiration_ue(M, interp_sides, Nsys: int, vinf_act: float) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute viscous-decambered Ue_bal from neural displacement thickness.
+    Falls back to explicit transpiration evaluation when (I - ue_m * ds) hits
+    near-singular resonance in deep stall (large delta*).
+    """
+    from .inviscid import get_ueinv
+
+    ds_est = _estimate_neural_dstar(M, interp_sides, Nsys)
+    ueinv = get_ueinv(M)
+    ue_nn = _build_neural_ue_vector(M, interp_sides, Nsys, ueinv, vinf_act)
 
     try:
-        ueinv = get_ueinv(M)
-        A = (eye(M.glob.Nsys) - M.vsol.ue_m @ diags(M.glob.U[1, :])).tocsc()
-        ue_bal = spsolve(A, ueinv)
-        if not np.any(np.isnan(ue_bal)):
-            M.glob.U[3, :] = ue_bal
-    except:
-        pass
+        A = np.eye(Nsys) - M.vsol.ue_m * ds_est[None, :]
+        ue_bal = np.linalg.solve(A, ueinv)
+        if (
+            np.any(np.isnan(ue_bal))
+            or np.max(np.abs(ue_bal)) > 4.2 * vinf_act
+            or np.min(ue_bal) < -0.4 * vinf_act
+            or np.max(ue_bal - ueinv) > 0.85 * vinf_act
+            or np.max(np.abs(np.diff(ue_bal[:M.foil.N]) - np.diff(ueinv[:M.foil.N]))) > 2.0 * vinf_act
+        ):
+            raise ValueError("Ill-conditioned transpiration matrix")
+    except Exception:
+        ue_bal = ueinv + M.vsol.ue_m @ (ds_est * ue_nn)
+
+    return ue_bal, ue_nn
+
+
+def _compute_viscous_ue_and_stag(M, interp_sides, Nsys: int) -> np.ndarray:
+    """
+    Compute viscous-decambered Ue_bal without clipping sign flips near stagnation
+    so stagpoint_move() finds the viscous stagnation point, then re-evaluate Ue_bal.
+    """
+    from .viscous import stagpoint_move
+
+    vinf_act = getattr(M.oper, "Vinf", getattr(M.param, "Vinf", 1.0))
+    vinf_act = vinf_act if vinf_act > 1e-4 else 1.0
+
+    ue_bal, _ = _solve_safe_transpiration_ue(M, interp_sides, Nsys, vinf_act)
+
+    # Walk stagnation point to viscous-decambered location
+    M.glob.U[3, :] = ue_bal
+    for _ in range(10):
+        I = M.isol.Istag
+        if M.glob.U[3, I[0]] >= 0.0 and M.glob.U[3, I[1]] >= 0.0:
+            break
+        stagpoint_move(M)
+
+    # Recompute Ue_bal with updated Istag and sgnue
+    ue_bal, ue_nn = _solve_safe_transpiration_ue(M, interp_sides, Nsys, vinf_act)
+
+    # Replace negative pockets downstream of LE (e.g. separation bubbles) with neural Ue
+    for side in range(2):
+        Is = M.vsol.Is[side]
+        xs = M.foil.x[0, Is]
+        le_idx = int(np.argmin(xs))
+        for idx, sf_i in enumerate(Is):
+            if ue_bal[sf_i] < 1e-3:
+                ue_bal[sf_i] = ue_nn[sf_i] if idx >= le_idx else max(abs(ue_bal[sf_i]), 1e-3)
+
+    if len(M.vsol.Is) > 2 and len(M.vsol.Is[2]) > 0:
+        iw = M.vsol.Is[2]
+        ue_bal[iw] = np.maximum(ue_bal[iw], 1e-3)
+
+    return ue_bal
+
+
+def apply_neural_overlay(M, thwaites_success: bool = True, res: Optional[dict] = None, batch_idx: int = 0) -> bool:
+    """
+    Inject AeroMoE_Net neural BL predictions into the solver state M in a
+    physically consistent manner:
+      1. Compute viscous-decambered Ue_bal and shift Istag accordingly.
+      2. March laminar/transition/turbulent/wake BL against Ue_bal starting
+         from exact Falkner-Skan stagnation similarity.
+      3. Whenever transition or turbulent marching fails to converge locally
+         (e.g. adverse-gradient separation cliff), recover cleanly using
+         AeroMoE_Net (theta, H, Ctau_eq) instead of falling back to Blasius/constant H.
+    """
+    from .boundary_layer import get_cteq, get_Hk
+    from .utils import norm2
+    from .viscous import (
+        _march_bl_side_njit,
+        _param_to_tuple,
+        _stagnation_newton_njit,
+        stagpoint_move,
+        store_transition,
+        thwaites_init,
+        wake_init,
+    )
+
+    if res is None:
+        ma_val = getattr(M.oper, "Mach", getattr(M.oper, "Ma", 0.0))
+        res = run_neural_inference(
+            M.oper.alpha,
+            M.oper.Re,
+            ma_val,
+            M.param.ncrit,
+            getattr(M.param, "xtr_upper", 1.0),
+            getattr(M.param, "xtr_lower", 1.0),
+            M.foil.x[0, :],
+            M.foil.x[1, :],
+            force_fallback=True,
+            cst_w_cache=getattr(M.oper, "_cst_cache", None),
+            _geo_cache=getattr(M, "_neural_geo_cache", None),
+        )
+
+    if res is None:
+        return False
+
+    xn = res["xn"]
+    nsys_expected = M.foil.N + (M.wake.N if hasattr(M, "wake") and M.wake.N > 0 else 0)
+    if nsys_expected > 0:
+        M.glob.Nsys = nsys_expected
+    Nsys = M.glob.Nsys
+
+    if M.glob.U.ndim != 2 or M.glob.U.shape != (4, Nsys):
+        M.glob.U = np.zeros((4, Nsys), dtype=np.float64)
+    if M.vsol.turb is None or len(M.vsol.turb) != Nsys:
+        M.vsol.turb = np.zeros(Nsys, dtype=bool)
+
+    interp_sides = _build_surface_interpolators(xn, res, batch_idx)
+    try:
+        ue_bal = _compute_viscous_ue_and_stag(M, interp_sides, Nsys)
+    except Exception:
+        return False
+
+    M.vsol.turb[:] = False
+    M.vsol.Xt[0, 1] = M.param.xtr_lower
+    M.vsol.Xt[1, 1] = M.param.xtr_upper
+    M._nn_init_applied = True
+
+    nu = M.param.mu0 / max(M.param.rho0, 1e-12)
+    param_tuple = _param_to_tuple(M.param)
+    empty_nn = np.empty(0, dtype=np.float64)
+
+    try:
+        for side in range(3):
+            Is = M.vsol.Is[side]
+            xi = np.asarray(M.isol.xi[Is], dtype=np.float64)
+            ue = np.asarray(ue_bal[Is], dtype=np.float64)
+            N = len(Is)
+            if N < 2:
+                continue
+
+            U = np.zeros((4, N), dtype=np.float64)
+            Aux = np.zeros(N, dtype=np.float64)
+            turb_local = np.zeros(N, dtype=bool)
+            wake_flag = (side == 2)
+            turb_flag = wake_flag
+
+            if wake_flag:
+                Aux[:] = M.vsol.wgap
+                U[:, 0] = wake_init(M, ue[0])
+                turb_local[0] = True
+                i0 = 0
+                thi = Hi = empty_nn
+            else:
+                xs = M.foil.x[0, Is]
+                thi, Hi, _ = _eval_surface_profiles(interp_sides, xs, side)
+                hitstag = xi[0] < 1e-8 * xi[-1]
+                if hitstag:
+                    K = ue[1] / max(xi[1], 1e-12)
+                else:
+                    dx_st = xi[1] - xi[0]
+                    rx_st = xi[1] / max(xi[0], 1e-12)
+                    K = (rx_st / max(dx_st, 1e-12)) * ue[0] - (1.0 / max(rx_st * dx_st, 1e-12)) * ue[1]
+                    if K <= 1e-3:
+                        K = ue[0] / max(xi[0], 1e-12)
+                th, ds = thwaites_init(max(K, 1e-4), nu)
+                xst = 1.0e-6
+                Ust = _stagnation_newton_njit(param_tuple, K, xst, th, ds)
+
+                i0 = 1 if hitstag else 0
+                if hitstag:
+                    U[:, 0] = Ust
+                    U[3, 0] = ue[0]
+                U[:, i0] = Ust
+                U[3, i0] = ue[i0]
+
+            tran_idx, tran_xt = _march_bl_side_njit(
+                param_tuple, xi, U, Aux, ue, turb_local, wake_flag, side < 2,
+                i0, turb_flag, M.param.ncrit, not wake_flag, thi, Hi,
+            )
+            M.vsol.turb[Is] = turb_local
+            M.glob.U[:, Is] = U
+            if tran_idx >= 0:
+                M.vsol.xt = tran_xt
+                store_transition(M, side, tran_idx)
+
+        stagpoint_move(M)
+    except Exception:
+        return False
+
     return True

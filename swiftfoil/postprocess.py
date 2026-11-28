@@ -20,7 +20,14 @@ from typing import TYPE_CHECKING, Tuple
 
 from .utils import cosd, sind, norm2, vprint
 from .inviscid import get_ueinv
-from .boundary_layer import get_H, get_uk, get_cf, get_rho, get_Ret, get_Hk
+from .boundary_layer import (
+    _get_H_njit,
+    _get_Hk_njit,
+    _get_Ret_njit,
+    _get_cf_njit,
+    _get_rho_njit,
+    _get_uk_njit,
+)
 
 if TYPE_CHECKING:
     from .core import SwiftFoil
@@ -97,11 +104,84 @@ def _calc_panel_forces_njit(N: int, X: np.ndarray, xref: np.ndarray, xzh: np.nda
 
     return cl, cl_ue, cl_alpha, cm, cdpi, ch
 
+
+@njit(cache=True)
+def _calc_skin_friction_njit(
+    U: np.ndarray,
+    foil_x: np.ndarray,
+    Is_arr: np.ndarray,
+    turb_arr: np.ndarray,
+    xstag: np.ndarray,
+    alpha: float,
+    rho: float,
+    Minf: float,
+    KTl: float,
+    Vinf: float,
+    H0: float,
+    gam: float,
+    rho0: float,
+    mu0: float,
+    Tsrat: float,
+) -> float:
+    """JIT-compiled skin-friction drag integration for one airfoil surface."""
+    cos_a = cosd(alpha)
+    sin_a = sind(alpha)
+    cf1 = 0.0
+    ue1 = 0.0
+    rho1 = rho
+    x1_0 = xstag[0]
+    x1_1 = xstag[1]
+    Df = 0.0
+    for i in range(len(Is_arr)):
+        idx = Is_arr[i]
+        U_node = U[:, idx]
+        cf2, _ = _get_cf_njit(U_node, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, turb_arr[idx], False)
+        ue2, _ = _get_uk_njit(U_node[3], Minf, KTl, Vinf)
+        rho2, _ = _get_rho_njit(U_node, Minf, KTl, Vinf, H0, gam, rho0)
+        x2_0 = foil_x[0, idx]
+        x2_1 = foil_x[1, idx]
+        dx = (x2_0 - x1_0) * cos_a + (x2_1 - x1_1) * sin_a
+        Df += 0.25 * (rho1 * cf1 * ue1 * ue1 + rho2 * cf2 * ue2 * ue2) * dx
+        cf1, ue1, x1_0, x1_1, rho1 = cf2, ue2, x2_0, x2_1, rho2
+    return Df
+
+
+@njit(cache=True)
+def _get_distributions_njit(
+    U: np.ndarray,
+    Is_arr: np.ndarray,
+    wake_flag: bool,
+    turb_arr: np.ndarray,
+    Minf: float,
+    KTl: float,
+    Vinf: float,
+    H0: float,
+    gam: float,
+    rho0: float,
+    mu0: float,
+    Tsrat: float,
+    ue_comp: np.ndarray,
+    cf: np.ndarray,
+    Ret: np.ndarray,
+    Hk: np.ndarray,
+):
+    """JIT-compiled per-station boundary layer distribution extractor."""
+    inv_vinf2 = 1.0 / (Vinf * Vinf)
+    for i in range(len(Is_arr)):
+        j = Is_arr[i]
+        Uj = U[:, j]
+        uk_val, _ = _get_uk_njit(Uj[3], Minf, KTl, Vinf)
+        cfloc, _ = _get_cf_njit(Uj, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, turb_arr[j], wake_flag)
+        ue_comp[j] = uk_val
+        cf[j] = cfloc * (uk_val * uk_val) * inv_vinf2
+        Ret[j], _ = _get_Ret_njit(Uj, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat)
+        Hk[j], _ = _get_Hk_njit(Uj, Minf, KTl, Vinf, H0, gam)
+
 # ============================================================================
 # FORCE & DISTRIBUTION CALCULATIONS
 # ============================================================================
 
-def calc_force(M: SwiftFoil):
+def calc_force(M: SwiftFoil, cl_only: bool = False):
     chord = M.geom.chord
     xref = M.geom.xref
     Vinf = M.param.Vinf
@@ -114,20 +194,21 @@ def calc_force(M: SwiftFoil):
     ue = M.glob.U[3, :] if M.oper.viscous else get_ueinv(M)
     cp, cp_ue = _get_cp_njit(ue, param.Minf, param.KTl, param.KTb, param.Vinf)
     M.post.cp = cp
-    
-    uei = get_ueinv(M)
-    cpi, _ = _get_cp_njit(uei, param.Minf, param.KTl, param.KTb, param.Vinf)
-    M.post.cpi = cpi
+
+    if not cl_only:
+        uei = get_ueinv(M)
+        cpi, _ = _get_cp_njit(uei, param.Minf, param.KTl, param.KTb, param.Vinf)
+        M.post.cpi = cpi
 
     xzh = M.geom.xzhinge if M.geom.xzhinge is not None else np.array([-999.0, 0.0])
-    
+
     cl, cl_ue, cl_alpha, cm, cdpi, ch = _calc_panel_forces_njit(N, M.foil.x, xref, xzh, alpha, cp, cp_ue)
 
     cl /= chord
     cm /= chord**2
     ch /= chord**2
     cdpi /= chord
-    
+
     M.post.cl = cl
     M.post.cl_ue = cl_ue / chord
     M.post.cl_alpha = cl_alpha / chord
@@ -135,18 +216,21 @@ def calc_force(M: SwiftFoil):
     M.post.ch = ch # Store hinge moment
     M.post.cdpi = cdpi
 
+    if cl_only:
+        return
+
     cd = 0.0
     cdf = 0.0
 
     if M.oper.viscous:
         iw = M.vsol.Is[2][-1]
         U_wake_end = M.glob.U[:, iw]
-        
-        H, H_U = get_H(U_wake_end)
-        uk, uk_ue = get_uk(U_wake_end[3], param)
-        
+
+        H, H_U = _get_H_njit(U_wake_end)
+        uk, uk_ue = _get_uk_njit(U_wake_end[3], param.Minf, param.KTl, param.Vinf)
+
         cd = 2.0 * U_wake_end[0] * (uk / Vinf)**((5.0 + H) / 2.0)
-        
+
         cd_U = 2.0 * U_wake_end[0] * (uk / Vinf)**((5.0 + H) / 2.0) * np.log(uk / Vinf) * 0.5 * H_U
         cd_U[0] += 2.0 * (uk / Vinf)**((5.0 + H) / 2.0)
         cd_U[3] += 2.0 * U_wake_end[0] * ((5.0 + H) / 2.0) * (uk / Vinf)**((3.0 + H) / 2.0) * (1.0 / Vinf) * uk_ue
@@ -154,28 +238,12 @@ def calc_force(M: SwiftFoil):
 
         Df = 0.0
         for si in range(2):
-            Is = M.vsol.Is[si]
-            cf1 = 0.0
-            ue1 = 0.0
-            rho1 = rho
-            x1 = M.isol.xstag
-            
-            for i in range(len(Is)):
-                idx = Is[i]
-                turb = M.vsol.turb[idx]
-                U_node = M.glob.U[:, idx]
-                
-                cf2, _ = get_cf(U_node, param, turb, wake=False)
-                ue2, _ = get_uk(U_node[3], param)
-                rho2, _ = get_rho(U_node, param)
-                
-                x2 = M.foil.x[:, idx]
-                dxv = x2 - x1
-                dx = dxv[0] * cosd(alpha) + dxv[1] * sind(alpha)
-                
-                Df += 0.25 * (rho1 * cf1 * ue1**2 + rho2 * cf2 * ue2**2) * dx
-                cf1, ue1, x1, rho1 = cf2, ue2, x2, rho2
-                
+            Is_arr = np.asarray(M.vsol.Is[si], dtype=np.int32)
+            Df += _calc_skin_friction_njit(
+                M.glob.U, M.foil.x, Is_arr, M.vsol.turb, M.isol.xstag, alpha, rho,
+                param.Minf, param.KTl, param.Vinf, param.H0, param.gam, param.rho0, param.mu0, param.Tsrat,
+            )
+
         cdf = Df / (qinf * chord)
 
     M.post.cd = cd
@@ -191,34 +259,24 @@ def get_distributions(M: SwiftFoil):
     M.post.th = M.glob.U[0, :].copy()
     M.post.ds = M.glob.U[1, :].copy()
     M.post.sa = M.glob.U[2, :].copy()
-    
-    ue_comp = np.zeros(M.glob.Nsys)
-    for i in range(M.glob.Nsys):
-        ue_comp[i], _ = get_uk(M.glob.U[3, i], M.param)
-    M.post.ue = ue_comp
-    M.post.uei = get_ueinv(M)
 
     N = M.glob.Nsys
-    cf = np.zeros(N)
-    Ret = np.zeros(N)
-    Hk = np.zeros(N)
-    
-    for si in range(3):
-        Is = M.vsol.Is[si]
-        wake_flag = (si == 2)
-        
-        for i in range(len(Is)):
-            j = Is[i]
-            Uj = M.glob.U[:, j]
-            turb_flag = M.vsol.turb[j]
-            
-            uk_val, _ = get_uk(Uj[3], M.param)
-            cfloc, _ = get_cf(Uj, M.param, turb_flag, wake_flag)
-            
-            cf[j] = cfloc * (uk_val**2) / (M.param.Vinf**2)
-            Ret[j], _ = get_Ret(Uj, M.param)
-            Hk[j], _ = get_Hk(Uj, M.param)
+    ue_comp = np.empty(N, dtype=np.float64)
+    cf = np.empty(N, dtype=np.float64)
+    Ret = np.empty(N, dtype=np.float64)
+    Hk = np.empty(N, dtype=np.float64)
+    param = M.param
 
+    for si in range(3):
+        Is_arr = np.asarray(M.vsol.Is[si], dtype=np.int32)
+        _get_distributions_njit(
+            M.glob.U, Is_arr, si == 2, M.vsol.turb,
+            param.Minf, param.KTl, param.Vinf, param.H0, param.gam, param.rho0, param.mu0, param.Tsrat,
+            ue_comp, cf, Ret, Hk,
+        )
+
+    M.post.ue = ue_comp
+    M.post.uei = get_ueinv(M)
     M.post.cf = cf
     M.post.Ret = Ret
     M.post.Hk = Hk

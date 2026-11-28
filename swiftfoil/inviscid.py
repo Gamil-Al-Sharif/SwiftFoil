@@ -659,29 +659,40 @@ def calc_ue_m(M: SwiftFoil):
 def rebuild_ue_m(M: SwiftFoil):
     N = M.foil.N
     Nw = M.wake.N
-    
-    row_idx = []
-    col_idx = []
-    data_val = []
-    
-    for i in range(N - 1):
-        ds = M.foil.s[i + 1] - M.foil.s[i]
-        row_idx.extend([i, i])
-        col_idx.extend([i, i + 1])
-        data_val.extend([-M.isol.sgnue[i] / ds, M.isol.sgnue[i+1] / ds])
-        
-    for i in range(Nw - 1):
-        ds = M.wake.s[i + 1] - M.wake.s[i]
-        row_idx.extend([N - 1 + i, N - 1 + i])
-        col_idx.extend([N + i, N + i + 1])
-        data_val.extend([-1.0 / ds, 1.0 / ds])
-        
-    M.vsol.sigma_m = sparse.csr_matrix((data_val, (row_idx, col_idx)), shape=(N + Nw - 2, N + Nw))
-    
+
+    ds_f = M.foil.s[1:N] - M.foil.s[:N - 1]
+    r_f = np.repeat(np.arange(N - 1, dtype=np.int32), 2)
+    c_f = np.empty(2 * (N - 1), dtype=np.int32)
+    idx_f = np.arange(N - 1, dtype=np.int32)
+    c_f[0::2] = idx_f
+    c_f[1::2] = idx_f + 1
+    d_f = np.empty(2 * (N - 1), dtype=np.float64)
+    d_f[0::2] = -M.isol.sgnue[:N - 1] / ds_f
+    d_f[1::2] = M.isol.sgnue[1:N] / ds_f
+
+    if Nw > 1:
+        ds_w = M.wake.s[1:Nw] - M.wake.s[:Nw - 1]
+        r_w = np.repeat(np.arange(N - 1, N - 1 + Nw - 1, dtype=np.int32), 2)
+        c_w = np.empty(2 * (Nw - 1), dtype=np.int32)
+        idx_w = np.arange(N, N + Nw - 1, dtype=np.int32)
+        c_w[0::2] = idx_w
+        c_w[1::2] = idx_w + 1
+        d_w = np.empty(2 * (Nw - 1), dtype=np.float64)
+        d_w[0::2] = -1.0 / ds_w
+        d_w[1::2] = 1.0 / ds_w
+        rows_sm = np.concatenate((r_f, r_w))
+        cols_sm = np.concatenate((c_f, c_w))
+        data_sm = np.concatenate((d_f, d_w))
+    else:
+        rows_sm, cols_sm, data_sm = r_f, c_f, d_f
+
+    M.vsol.sigma_m = sparse.csr_matrix((data_sm, (rows_sm, cols_sm)), shape=(N + Nw - 2, N + Nw))
+
     sgue = np.concatenate((M.isol.sgnue, np.ones(Nw)))
     diag_sgue = sparse.diags(sgue, format='csr')
-    
+
     M.vsol.ue_m = diag_sgue @ M.vsol.ue_sigma @ M.vsol.sigma_m
+    M.vsol.ue_m_coo = sparse.coo_matrix(M.vsol.ue_m)
 
 def rebuild_isol(M: SwiftFoil):
     assert len(M.isol.gam) > 0, 'No inviscid reference solution exists to rebuild.'
