@@ -1,0 +1,16 @@
+# Python & Numba caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.nbc
+*.nbi
+
+# Pytest & benchmarks
+.pytest_cache/
+.benchmarks/
+.coverage
+htmlcov/
+
+# Scratch logs & archives
+*.log
+*.rar
