@@ -734,6 +734,8 @@ def _sweep_worker(
             run_c = 0.0001
 
         if run_c is not None:
+            if sweep_mode == "cl" and foil.oper.initbl and nres_chunk is not None and "target_alphas" in nres_chunk:
+                foil.oper.alpha = float(nres_chunk["target_alphas"][i])
             foil.setoper(cl=run_c, Re=run_r, Ma=run_m, visc=visc_flag)
         else:
             foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
@@ -812,6 +814,8 @@ def run_sweep(
             run_c = 0.0001
 
         if run_c is not None:
+            if sweep_mode == "cl" and foil.oper.initbl and nres is not None and "target_alphas" in nres:
+                foil.oper.alpha = float(nres["target_alphas"][i])
             foil.setoper(cl=run_c, Re=run_r, Ma=run_m, visc=visc_flag)
         else:
             foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
@@ -1222,8 +1226,8 @@ def run_parallel_sweep(
             # We'll just match by closest value
             chunk_dict = {key: [] for key in nres.keys()}
             for val in chunk:
-                # Find closest index in target_alphas
-                idx = np.argmin(np.abs(nres["target_alphas"] - val))
+                # Find closest index in original sweep_vals
+                idx = np.argmin(np.abs(sweep_vals - val))
                 for key in nres.keys():
                     chunk_dict[key].append(nres[key][idx])
             
@@ -1308,7 +1312,7 @@ def _run_multi_polar_pair(
 
         if inner_mode == "cl":
             run_c = 0.0001 if val == 0.0 else float(val)
-            if foil.oper.initbl and nres is not None and "target_alphas" in nres and abs(float(val)) >= 0.1:
+            if foil.oper.initbl and nres is not None and "target_alphas" in nres:
                 foil.oper.alpha = float(nres["target_alphas"][i])
             foil.setoper(cl=run_c, Re=float(re_val), Ma=float(mach_val), visc=visc_flag)
         else:
@@ -1320,7 +1324,7 @@ def _run_multi_polar_pair(
         except Exception:
             pass
 
-        if not foil.glob.conv and visc_flag and nres is not None and inner_mode == "alpha":
+        if not foil.glob.conv and visc_flag and nres is not None and inner_mode in ("alpha", "cl"):
             _retry_with_neural_init(foil, inner_mode, nres, i)
 
         if not foil.glob.conv and visc_flag:

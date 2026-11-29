@@ -310,12 +310,13 @@ def _solve_safe_transpiration_ue(M, interp_sides, Nsys: int, vinf_act: float) ->
     try:
         A = np.eye(Nsys) - M.vsol.ue_m * ds_est[None, :]
         ue_bal = np.linalg.solve(A, ueinv)
+        du_diff = np.max(np.abs(np.diff(ue_bal[:M.foil.N]) - np.diff(ueinv[:M.foil.N])))
         if (
             np.any(np.isnan(ue_bal))
             or np.max(np.abs(ue_bal)) > 4.2 * vinf_act
             or np.min(ue_bal) < -0.4 * vinf_act
-            or np.max(ue_bal - ueinv) > 0.85 * vinf_act
-            or np.max(np.abs(np.diff(ue_bal[:M.foil.N]) - np.diff(ueinv[:M.foil.N]))) > 2.0 * vinf_act
+            or np.max(ue_bal - ueinv) > 0.70 * vinf_act
+            or du_diff > 1.0 * vinf_act
         ):
             raise ValueError("Ill-conditioned transpiration matrix")
     except Exception:

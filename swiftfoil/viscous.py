@@ -93,6 +93,7 @@ def solve_viscous(M: SwiftFoil):
 
         if M.glob.conv:
             M._last_conv_alpha = float(M.oper.alpha)
+            M._last_conv_cond = (float(M.oper.Re), float(M.oper.Ma), float(M.param.ncrit))
             M.post.solver_source = "IBL+NN" if (getattr(M.oper, "use_neural", False) or getattr(M, "_nn_init_applied", False)) else "IBL"
             M._nn_init_applied = False
             calc_force(M)
@@ -245,7 +246,17 @@ def solve_coupled(M: SwiftFoil):
     _STAG_WINDOW = 5
     _STAG_TOL = 1e-9   # absolute change in Rnorm to declare stagnation
 
-    update_jac = True
+    # Restrict early dead-end abort strictly to Phase-1 direct solves before Phase-2 neural init
+    is_p1_direct = (
+        (not getattr(M.oper, "use_neural", False))
+        and M.oper.initbl
+        and (not M.oper.givencl)
+    )
+    min_Rnorm = np.inf
+    non_impr_steps = 0
+    steps_since_jac = 999
+    prev_turb = None
+    prev_Rnorm = np.inf
 
     from .postprocess import calc_force
 
@@ -288,9 +299,34 @@ def solve_coupled(M: SwiftFoil):
                     vprint(M.param.verb, 1,
                            f"[+] Stagnation accepted: Rnorm={Rnorm:.2e} (spread={spread:.2e})")
                     break
+                if is_p1_direct and iNewton >= 40 and spread < 1e-4 and Rnorm > 0.5:
+                    M.glob.conv = False
+                    break
 
-            # Issue 2 fix: Lag-Jacobian logic passed to solve_glob
-            rebuild_jac = (iNewton % 3 == 0) or M.glob.realloc or (Rnorm > 1e-3)
+            if is_p1_direct and iNewton >= 32:
+                if Rnorm < min_Rnorm * 0.99:
+                    min_Rnorm = Rnorm
+                    non_impr_steps = 0
+                else:
+                    non_impr_steps += 1
+                if non_impr_steps >= 18 and Rnorm > 1.0:
+                    M.glob.conv = False
+                    break
+
+            turb_changed = (prev_turb is None) or (not np.array_equal(M.vsol.turb, prev_turb))
+            if turb_changed:
+                prev_turb = M.vsol.turb.copy()
+
+            rebuild_jac = (
+                (steps_since_jac >= 3)
+                or M.glob.realloc
+                or turb_changed
+                or (Rnorm > 0.05)
+                or (Rnorm > 0.75 * prev_Rnorm)
+            )
+            steps_since_jac = 0 if rebuild_jac else (steps_since_jac + 1)
+            prev_Rnorm = Rnorm
+
             solve_glob(M, rebuild_jac)
             update_state(M)
 
@@ -302,9 +338,118 @@ def solve_coupled(M: SwiftFoil):
             M.glob.conv = False
             break
 
+
+@njit(cache=True)
+def _partition_ru_njit(
+    ru_row: np.ndarray,
+    ru_col: np.ndarray,
+    ru_data: np.ndarray,
+    A_row: np.ndarray,
+    A_col: np.ndarray,
+    A_data: np.ndarray,
+    B: np.ndarray,
+) -> int:
+    """Partition R_U COO entries into BL-state sparse matrix A (012) and dense coupling B (ue)."""
+    n = len(ru_row)
+    B.fill(0.0)
+    kA = 0
+    for i in range(n):
+        r = ru_row[i]
+        c = ru_col[i]
+        val = ru_data[i]
+        st = c >> 2
+        v = c & 3
+        if v < 3:
+            A_row[kA] = r
+            A_col[kA] = 3 * st + v
+            A_data[kA] = val
+            kA += 1
+        else:
+            B[r, st] += val
+    return kA
+
+
+@njit(cache=True)
+def _solve_lu_dense_rhs_njit(
+    L_indptr: np.ndarray,
+    L_indices: np.ndarray,
+    L_data: np.ndarray,
+    U_indptr: np.ndarray,
+    U_indices: np.ndarray,
+    U_data: np.ndarray,
+    inv_pr: np.ndarray,
+    inv_pc: np.ndarray,
+    RHS: np.ndarray,
+    X_out: np.ndarray,
+):
+    """Solve L * U * P_c X = P_r RHS using CSR triangular factors across multi-column RHS."""
+    m = len(inv_pr)
+    ncols = RHS.shape[1]
+    Y = np.empty((m, ncols), dtype=np.float64)
+    for i in range(m):
+        src = inv_pr[i]
+        for j in range(ncols):
+            Y[i, j] = RHS[src, j]
+    for i in range(m):
+        p0 = L_indptr[i]
+        p1 = L_indptr[i + 1]
+        for p in range(p0, p1):
+            col = L_indices[p]
+            if col < i:
+                fac = L_data[p]
+                for j in range(ncols):
+                    Y[i, j] -= fac * Y[col, j]
+            elif col == i:
+                diag = L_data[p]
+                if diag != 1.0:
+                    invd = 1.0 / diag
+                    for j in range(ncols):
+                        Y[i, j] *= invd
+    for i in range(m - 1, -1, -1):
+        p0 = U_indptr[i]
+        p1 = U_indptr[i + 1]
+        diag = 1.0
+        for p in range(p0, p1):
+            col = U_indices[p]
+            if col > i:
+                fac = U_data[p]
+                for j in range(ncols):
+                    Y[i, j] -= fac * Y[col, j]
+            elif col == i:
+                diag = U_data[p]
+        invd = 1.0 / diag
+        for j in range(ncols):
+            Y[i, j] *= invd
+    for i in range(m):
+        dst = inv_pc[i]
+        for j in range(ncols):
+            X_out[dst, j] = Y[i, j]
+
+
+def _ensure_schur_buffers(M: SwiftFoil, Nsys: int, max_nnz: int):
+    """Allocate or resize reusable Schur-complement work buffers on M.glob."""
+    n_bl = 3 * Nsys
+    if (
+        getattr(M.glob, "_schur_Nsys", -1) != Nsys
+        or getattr(M.glob, "_schur_max_nnz", 0) < max_nnz
+    ):
+        M.glob._schur_Nsys = Nsys
+        M.glob._schur_max_nnz = max_nnz
+        M.glob._schur_A_row = np.empty(max_nnz, dtype=np.int32)
+        M.glob._schur_A_col = np.empty(max_nnz, dtype=np.int32)
+        M.glob._schur_A_data = np.empty(max_nnz, dtype=np.float64)
+        M.glob._schur_B = np.empty((n_bl, Nsys), dtype=np.float64, order="C")
+        M.glob._schur_rhs_all = np.empty((n_bl, 1 + Nsys), dtype=np.float64, order="C")
+        M.glob._schur_sol_all = np.empty((n_bl, 1 + Nsys), dtype=np.float64, order="C")
+        M.glob._schur_rhs_1 = np.empty((n_bl, 1), dtype=np.float64, order="C")
+        M.glob._schur_sol_1 = np.empty((n_bl, 1), dtype=np.float64, order="C")
+        M.glob._schur_dU = np.empty((4, Nsys), dtype=np.float64)
+
+
 def solve_glob(M: SwiftFoil, rebuild_jac: bool = True):
     Nsys = M.glob.Nsys
     docl = 1 if M.oper.givencl else 0
+    n_bl = 3 * Nsys
 
     ue = M.glob.U[3, :].copy()
     ds = M.glob.U[1, :]
@@ -312,77 +457,124 @@ def solve_glob(M: SwiftFoil, rebuild_jac: bool = True):
     ue = np.maximum(ue, 1e-10 * uemax)
 
     ueinv = get_ueinv(M)
-    NN = 4 * Nsys + docl
-
     R_ue = ue - (ueinv + M.vsol.ue_m @ (ds * ue))
-    R = np.empty(3 * Nsys + Nsys + docl, dtype=np.float64)
-    R[: 3 * Nsys] = M.glob.R
-    R[3 * Nsys : 4 * Nsys] = R_ue
 
-    if docl:
-        R[4 * Nsys] = M.post.cl - M.oper.cltgt
-
-    if rebuild_jac or not hasattr(M.glob, 'solver') or M.glob.solver is None:
+    cache = getattr(M.glob, "_schur_cache", None)
+    if rebuild_jac or cache is None or cache[0] != Nsys or cache[1] != docl:
         if hasattr(M.glob, "R_U_coo") and M.glob.R_U_coo is not None:
             ru_row, ru_col, ru_data = M.glob.R_U_coo
         else:
             R_U_coo = M.glob.R_U.tocoo()
             ru_row, ru_col, ru_data = R_U_coo.row, R_U_coo.col, R_U_coo.data
 
-        rows, cols, datas = [ru_row], [ru_col], [ru_data]
+        _ensure_schur_buffers(M, Nsys, len(ru_row))
+        A_row = M.glob._schur_A_row
+        A_col = M.glob._schur_A_col
+        A_data = M.glob._schur_A_data
+        B = M.glob._schur_B
 
-        row_ue = np.arange(3 * Nsys, 4 * Nsys, dtype=np.int32)
-        rows.append(row_ue)
-        cols.append(3 + 4 * np.arange(Nsys, dtype=np.int32))
-        datas.append(np.ones(Nsys))
-
-        ue_m_coo = getattr(M.vsol, "ue_m_coo", None)
-        if ue_m_coo is None:
-            ue_m_coo = sparse.coo_matrix(M.vsol.ue_m)
-            M.vsol.ue_m_coo = ue_m_coo
-        ue_m_row = ue_m_coo.row.astype(np.int32)
-        ue_m_col = ue_m_coo.col.astype(np.int32)
-        rows.append(3 * Nsys + ue_m_row)
-        cols.append(3 + 4 * ue_m_col)
-        datas.append(-ue_m_coo.data * ds[ue_m_col])
-
-        rows.append(3 * Nsys + ue_m_row)
-        cols.append(1 + 4 * ue_m_col)
-        datas.append(-ue_m_coo.data * ue[ue_m_col])
-
-        if docl:
-            _, Ru_alpha, Rcla_U = clalpha_residual(M)
-            rows.append(row_ue)
-            cols.append(np.full(Nsys, 4 * Nsys, dtype=np.int32))
-            datas.append(Ru_alpha)
-
-            nz = Rcla_U != 0
-            rows.append(np.full(int(np.sum(nz)), 4 * Nsys, dtype=np.int32))
-            cols.append(np.arange(4 * Nsys + 1, dtype=np.int32)[nz])
-            datas.append(Rcla_U[nz])
+        kA = _partition_ru_njit(ru_row, ru_col, ru_data, A_row, A_col, A_data, B)
+        A_csc = sparse.coo_matrix(
+            (A_data[:kA], (A_row[:kA], A_col[:kA])), shape=(n_bl, n_bl)
+        ).tocsc()
 
         from scipy.sparse.linalg import splu
-        R_V_csc = sparse.coo_matrix(
-            (np.concatenate(datas), (np.concatenate(rows), np.concatenate(cols))),
-            shape=(NN, NN),
-        ).tocsc()
+
         try:
-            solver = splu(R_V_csc, diag_pivot_thresh=0.05)
+            lu_A = splu(A_csc, diag_pivot_thresh=0.05)
         except Exception:
-            reg = 1e-8 * sparse.eye(NN, format="csc")
-            solver = splu(R_V_csc + reg, diag_pivot_thresh=0.05)
-        M.glob.solver = solver
-        M.glob.R_V_csc = R_V_csc
+            reg = 1e-8 * sparse.eye(n_bl, format="csc")
+            lu_A = splu(A_csc + reg, diag_pivot_thresh=0.05)
+
+        L_csr = lu_A.L.tocsr()
+        U_csr = lu_A.U.tocsr()
+        inv_pr = np.empty(n_bl, dtype=np.int32)
+        inv_pc = np.empty(n_bl, dtype=np.int32)
+        inv_pr[lu_A.perm_r] = np.arange(n_bl, dtype=np.int32)
+        inv_pc[lu_A.perm_c] = np.arange(n_bl, dtype=np.int32)
+
+        rhs_all = M.glob._schur_rhs_all
+        sol_all = M.glob._schur_sol_all
+        rhs_all[:, 0] = -M.glob.R
+        rhs_all[:, 1:] = B
+
+        _solve_lu_dense_rhs_njit(
+            L_csr.indptr, L_csr.indices, L_csr.data,
+            U_csr.indptr, U_csr.indices, U_csr.data,
+            inv_pr, inv_pc, rhs_all, sol_all,
+        )
+
+        Ainv_r = sol_all[:, 0]
+        Ainv_B = sol_all[:, 1:]
+        Ainv_B_ds = np.ascontiguousarray(Ainv_B[1::3, :])
+        C_ds = np.ascontiguousarray(-M.vsol.ue_m * ue[None, :])
+
+        S_ue = np.ascontiguousarray(-M.vsol.ue_m * ds[None, :])
+        S_ue.flat[:: Nsys + 1] += 1.0
+        S_ue -= C_ds @ Ainv_B_ds
+
+        rhs_ue = -R_ue - C_ds @ Ainv_r[1::3]
+        if docl:
+            _, Ru_alpha, Rcla_U = clalpha_residual(M)
+            S_sys = np.zeros((Nsys + 1, Nsys + 1), dtype=np.float64)
+            S_sys[:Nsys, :Nsys] = S_ue
+            S_sys[:Nsys, Nsys] = Ru_alpha
+            S_sys[Nsys, : M.foil.N] = Rcla_U[3 : 4 * M.foil.N : 4]
+            S_sys[Nsys, Nsys] = Rcla_U[-1]
+            rhs_u = np.empty(Nsys + 1, dtype=np.float64)
+            rhs_u[:Nsys] = rhs_ue
+            rhs_u[Nsys] = -(M.post.cl - M.oper.cltgt)
+        else:
+            S_sys = S_ue
+            rhs_u = rhs_ue
+
+        M.glob._schur_cache = (
+            Nsys, docl,
+            L_csr.indptr, L_csr.indices, L_csr.data,
+            U_csr.indptr, U_csr.indices, U_csr.data,
+            inv_pr, inv_pc, Ainv_B, C_ds, S_sys,
+        )
     else:
-        solver = M.glob.solver
+        (
+            _, _,
+            L_ip, L_ix, L_dt,
+            U_ip, U_ix, U_dt,
+            inv_pr, inv_pc, Ainv_B, C_ds, S_sys,
+        ) = cache
+        _ensure_schur_buffers(M, Nsys, 0)
+        rhs_1 = M.glob._schur_rhs_1
+        sol_1 = M.glob._schur_sol_1
+        rhs_1[:, 0] = -M.glob.R
+        _solve_lu_dense_rhs_njit(
+            L_ip, L_ix, L_dt, U_ip, U_ix, U_dt, inv_pr, inv_pc, rhs_1, sol_1
+        )
+        Ainv_r = sol_1[:, 0]
+        rhs_ue = -R_ue - C_ds @ Ainv_r[1::3]
+        if docl:
+            rhs_u = np.empty(Nsys + 1, dtype=np.float64)
+            rhs_u[:Nsys] = rhs_ue
+            rhs_u[Nsys] = -(M.post.cl - M.oper.cltgt)
+        else:
+            rhs_u = rhs_ue
 
-    dV = -solver.solve(R)
+    try:
+        sol_u = np.linalg.solve(S_sys, rhs_u)
+    except np.linalg.LinAlgError:
+        S_reg = S_sys.copy()
+        S_reg.flat[:: S_reg.shape[0] + 1] += 1e-8
+        sol_u = np.linalg.solve(S_reg, rhs_u)
 
-    if np.any(np.isnan(dV)):
+    d_ue = sol_u[:Nsys]
+    d_012 = Ainv_r - Ainv_B @ d_ue
+
+    if np.any(np.isnan(d_ue)) or np.any(np.isnan(d_012)):
         raise ValueError("NaN in linear solution.")
 
-    M.glob.dU = np.reshape(dV[0 : 4 * Nsys], (4, Nsys), order="F")
-    M.glob.dalpha = dV[-1] if docl else 0.0
+    dU = M.glob._schur_dU
+    dU[0:3, :] = np.reshape(d_012, (3, Nsys), order="F")
+    dU[3, :] = d_ue
+    M.glob.dU = dU.copy()
+    M.glob.dalpha = float(sol_u[Nsys]) if docl else 0.0
 
 
 def clalpha_residual(M: SwiftFoil) -> Tuple[float, np.ndarray, np.ndarray]:

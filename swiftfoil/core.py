@@ -190,8 +190,6 @@ class SwiftFoil:
         self.glob, self.post, self.param = Glob(), Post(), Param()
         self._neural_geo_cache = {}
         self._last_conv_alpha: Optional[float] = None
-        self._engine = None
-        self._engine_disabled = False
 
         from .geometry import set_coords, naca_points, cst_points
 
@@ -203,27 +201,6 @@ class SwiftFoil:
             naca_points(self, naca)
 
         make_panels(self, npanel, None)
-
-    @property
-    def engine(self):
-        if self._engine_disabled:
-            return None
-        if self._engine is None:
-            try:
-                from .empirical_engine import get_cached_engine
-                import os
-                self._engine = get_cached_engine(
-                    os.path.join(os.path.dirname(__file__), "deep_aero_analysis2"),
-                    verbose=False,
-                )
-            except Exception:
-                self._engine = None
-        return self._engine
-
-    @engine.setter
-    def engine(self, val):
-        self._engine = val
-        self._engine_disabled = (val is None)
 
     def setoper(self, alpha=None, cl=None, Re=None, Ma=None, visc=None, Mach=None):
         if Mach is not None:
@@ -908,17 +885,29 @@ class SwiftFoil:
         for _ in range(36):
             if (time.time() - t0) > 30.0:
                 break
-            if abs(step_a) < min_step_a:
-                # Try leaping across a separation/bubble cliff with a cold solve
-                if cold_leaps >= 3:
+            leaped = False
+            eff_min_step = 0.2 if abs(cur_cl - target_cl) < 0.08 else min_step_a
+            if abs(step_a) < eff_min_step:
+                # Try leaping across a separation/bubble cliff with a cold/NN solve
+                if cold_leaps >= 5:
                     break
                 cold_leaps += 1
-                leaped = False
-                leap_targets = [cur_a + direction * 2.0, float(round(cur_a + direction * 2.0)), cur_a + direction * 3.0]
+                leap_targets = [
+                    cur_a + direction * 1.0,
+                    cur_a + direction * 1.5,
+                    cur_a + direction * 2.0,
+                    float(round(cur_a + direction * 2.0)),
+                    cur_a + direction * 3.0,
+                ]
                 if abs(cur_a) < 3.0 and direction < 0:
                     leap_targets.append(cur_a + direction * 5.0)
                 if leap_hint is not None and (leap_hint - cur_a) * direction >= 1.5:
                     leap_targets.append(float(leap_hint))
+                # If near negative stall cliff targeting low/zero Cl, include separated negative anchors to walk back up
+                if direction < 0 and target_cl <= 0.15 and cold_leaps >= 2:
+                    for neg_anc in (-12.0, -13.0, -14.5, -16.0):
+                        if neg_anc < cur_a - 0.5:
+                            leap_targets.append(neg_anc)
                 leap_targets = list(dict.fromkeys(round(max(-20.0, min(24.0, a)), 3) for a in leap_targets if abs(a - cur_a) >= 0.5))
                 for leap_a in leap_targets:
                     for use_nn in (False, True):
@@ -927,7 +916,7 @@ class SwiftFoil:
                         self.oper.initbl = True
                         self.oper.redowake = True
                         self.oper.use_neural = use_nn
-                        self.param.niglob = 80 if not use_nn else 55
+                        self.param.niglob = 90 if not use_nn else 65
                         self.param.relax = orig_relax if not use_nn else 0.5
                         try:
                             solve_viscous(self)
@@ -990,25 +979,33 @@ class SwiftFoil:
                 U_blend[1, :] = np.maximum(U_blend[1, :], 1.05 * U_blend[0, :])
                 U_blend[2, :] = np.maximum(U_blend[2, :], 1e-5)
 
-                for ag, ug, tg, xg, un in (
-                    (a_star, U_blend, new_turb, new_Xt, step_used_nn or cur_nn),
-                    (next_a, new_U, new_turb, new_Xt, step_used_nn),
-                    (cur_a, cur_U, cur_turb, cur_Xt, cur_nn),
-                ):
+                candidates = (
+                    ((next_a, new_U, new_turb, new_Xt, step_used_nn),)
+                    if abs(next_a - cur_a) > 2.5
+                    else (
+                        (a_star, U_blend, new_turb, new_Xt, step_used_nn or cur_nn),
+                        (next_a, new_U, new_turb, new_Xt, step_used_nn),
+                        (cur_a, cur_U, cur_turb, cur_Xt, cur_nn),
+                    )
+                )
+                for ag, ug, tg, xg, un in candidates:
                     if _polish(ag, ug, tg, xg, un):
                         self.param.niglob, self.param.relax = orig_niglob, orig_relax
                         return True
-                break
+                # If a wide leap jumped across a stall cliff into the opposite Cl side,
+                # walk from the new side toward target_cl rather than aborting.
+                if abs(next_a - cur_a) <= 2.5:
+                    break
 
             # Detect post-stall Cl reversal so unreachable Cl exits promptly to fallback
-            if steps_done >= 3 and abs(next_a) > 10.0 and (new_cl - cur_cl) * direction < -0.05:
+            if (not leaped) and steps_done >= 3 and abs(next_a) > 10.0 and (new_cl - cur_cl) * direction < -0.05:
                 break
 
             cur_a, cur_cl = next_a, new_cl
             cur_U, cur_turb, cur_Xt, cur_nn = new_U, new_turb, new_Xt, step_used_nn
             direction = 1.0 if target_cl > cur_cl else -1.0
-            max_step_a = 1.0 if (hit_cliff or abs(cur_a) >= 5.0) else 2.0
-            step_a = direction * min(max(abs(step_a), 0.5) * (1.25 if not hit_cliff else 1.5), max_step_a)
+            max_step_a = 0.5 if abs(cur_cl - target_cl) < 0.08 else (1.0 if (hit_cliff or abs(cur_a) >= 5.0) else 2.0)
+            step_a = direction * min(max(abs(step_a), 0.25 if abs(cur_cl - target_cl) < 0.08 else 0.5) * (1.25 if not hit_cliff else 1.5), max_step_a)
 
         self.param.niglob, self.param.relax = orig_niglob, orig_relax
         return False
@@ -1033,12 +1030,14 @@ class SwiftFoil:
             and self.glob.U.shape[1] == (self.foil.N + self.wake.N)
             and not getattr(self.post, "is_neural_result", False)
         )
-        if orig_conv and has_sol and self.oper.givencl and abs(self.post.cl - target_cl) < 0.001:
+        cur_cond = (float(self.oper.Re), float(self.oper.Ma), float(self.param.ncrit))
+        same_cond = getattr(self, "_last_conv_cond", None) == cur_cond
+        if orig_conv and has_sol and same_cond and self.oper.givencl and abs(self.post.cl - target_cl) < 0.001:
             return
 
         saved_state = (
             (self.oper.alpha, self.post.cl, self.glob.U.copy(), self.vsol.turb.copy(), self.vsol.Xt.copy())
-            if (orig_conv and has_sol)
+            if (orig_conv and has_sol and same_cond and not self.oper.initbl)
             else None
         )
 
@@ -1120,7 +1119,12 @@ class SwiftFoil:
         self.oper.cltgt = target_cl
         self.oper.use_neural = False
         self.param.niglob = 45
-        for a_try in dict.fromkeys([round(alpha_seed, 4), round(alpha_guess, 4)]):
+        try_order = (
+            [round(alpha_guess, 4), round(alpha_seed, 4)]
+            if abs(target_cl) < 0.25
+            else [round(alpha_seed, 4), round(alpha_guess, 4)]
+        )
+        for a_try in dict.fromkeys(try_order):
             self.oper.alpha = a_try
             self.oper.initbl = True
             try:
