@@ -320,9 +320,25 @@ class SwiftFoil:
         else:
             best_alpha = float(alphas_grid[int(np.argmin(np.abs(diff)))])
 
-        return self._apply_pure_neural_fallback(best_alpha)
+        ok = self._apply_pure_neural_fallback(best_alpha)
+        if not ok or abs(float(self.post.cl) - float(target_cl)) > 0.15:
+            self.glob.conv = False
+            return False
+        return True
 
     def solve(self, smart_step=True):
+        ma_val = float(self.oper.Ma)
+        if not (np.isfinite(ma_val) and 0.0 <= ma_val < 1.0):
+            raise ValueError(f"Mach number {ma_val} is outside valid subsonic range [0.0, 1.0).")
+        if self.oper.viscous and not (np.isfinite(float(self.oper.Re)) and float(self.oper.Re) > 0.0):
+            raise ValueError(f"Reynolds number must be > 0 in viscous mode (got {self.oper.Re}).")
+        if not (np.isfinite(float(self.param.ncrit)) and float(self.param.ncrit) > 0.0):
+            raise ValueError(f"Ncrit must be > 0 (got {self.param.ncrit}).")
+        if float(self.param.Tu) < 0.0 or float(self.param.ks) < 0.0:
+            raise ValueError("Turbulence intensity Tu and roughness ks must be non-negative.")
+        if not (0.0 <= float(self.param.xtr_upper) <= 1.0 and 0.0 <= float(self.param.xtr_lower) <= 1.0):
+            raise ValueError("Transition trip locations xtr_upper and xtr_lower must lie within [0.0, 1.0].")
+
         # Apply Environmental Bypass Transition (Dynamic Ncrit) idempotently across sweeps
         base_ncrit = (
             self.param._ncrit_base
@@ -358,19 +374,20 @@ class SwiftFoil:
                 solve_inviscid(self)
                 cl1, a1 = self.post.cl, 1.0
 
-                for _ in range(15):
+                for _ in range(25):
                     if abs(cl1 - self.oper.cltgt) < 1e-5:
                         break
                     dcl = cl1 - cl0
                     if abs(dcl) < 1e-8:
                         break
 
-                    a_new = a1 + (self.oper.cltgt - cl1) * (a1 - a0) / dcl
+                    a_new = max(-85.0, min(85.0, a1 + (self.oper.cltgt - cl1) * (a1 - a0) / dcl))
                     a0, cl0 = a1, cl1
                     a1 = a_new
                     self.oper.alpha = a1
                     solve_inviscid(self)
                     cl1 = self.post.cl
+                self.glob.conv = bool(abs(self.post.cl - self.oper.cltgt) < 1e-3)
             else:
                 solve_inviscid(self)
         else:

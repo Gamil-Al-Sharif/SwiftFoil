@@ -48,7 +48,7 @@ def _get_Mach2_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: flo
     """Calculates squared Mach number and its Jacobian."""
     if Minf > 0.0:
         uk, uk_u = _get_uk_njit(U[3], Minf, KTl, Vinf)
-        c2 = (gam - 1.0) * (H0 - 0.5 * uk**2)
+        c2 = max((gam - 1.0) * (H0 - 0.5 * uk**2), 1e-6)
         c2_uk = (gam - 1.0) * (-uk)
         M2 = uk**2 / c2
         M2_uk = 2.0 * uk / c2 - M2 / c2 * c2_uk
@@ -130,27 +130,27 @@ def _get_Ret_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: float
         uk, uk_u = _get_uk_njit(U[3], Minf, KTl, Vinf)
         gmi = gam - 1.0
         
-        Tr = 1.0 - 0.5 * uk**2 / H0
+        Tr = max(1.0 - 0.5 * uk**2 / H0, 1e-4)
         Tr_uk = -uk / H0
-        
+
         f = Tr**1.5 * (1.0 + Tsrat) / (Tr + Tsrat)
         f_Tr = 1.5 * f / Tr - f / (Tr + Tsrat)
-        
+
         mu = mu0 * f
         mu_uk = mu0 * f_Tr * Tr_uk
-        
+
         den = 1.0 + 0.5 * gmi * M2
         den_M2 = 0.5 * gmi
         rho = rho0 / (den**(1.0 / gmi))
         rho_U = (-1.0 / gmi) * rho / den * den_M2 * M2_U
-        
+
         Ret = rho * uk * U[0] / mu
         Ret_U = (rho_U * uk * U[0] / mu 
                  + (rho * U[0] / mu - Ret / mu * mu_uk) * np.array([0.0, 0.0, 0.0, uk_u]) 
                  + rho * uk / mu * np.array([1.0, 0.0, 0.0, 0.0]))
     else:
         Ret = rho0 * U[0] * U[3] / mu0
-        Ret_U = np.array([U[3], 0.0, 0.0, U[0]]) / mu0
+        Ret_U = rho0 * np.array([U[3], 0.0, 0.0, U[0]]) / mu0
     return Ret, Ret_U
 
 @njit(cache=True)

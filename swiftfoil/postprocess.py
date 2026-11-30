@@ -229,11 +229,12 @@ def calc_force(M: SwiftFoil, cl_only: bool = False):
         H, H_U = _get_H_njit(U_wake_end)
         uk, uk_ue = _get_uk_njit(U_wake_end[3], param.Minf, param.KTl, param.Vinf)
 
-        cd = 2.0 * U_wake_end[0] * (uk / Vinf)**((5.0 + H) / 2.0)
+        uk_rat = uk / Vinf if uk / Vinf > 1e-8 else 1e-8
+        cd = 2.0 * U_wake_end[0] * uk_rat**((5.0 + H) / 2.0)
 
-        cd_U = 2.0 * U_wake_end[0] * (uk / Vinf)**((5.0 + H) / 2.0) * np.log(uk / Vinf) * 0.5 * H_U
-        cd_U[0] += 2.0 * (uk / Vinf)**((5.0 + H) / 2.0)
-        cd_U[3] += 2.0 * U_wake_end[0] * ((5.0 + H) / 2.0) * (uk / Vinf)**((3.0 + H) / 2.0) * (1.0 / Vinf) * uk_ue
+        cd_U = 2.0 * U_wake_end[0] * uk_rat**((5.0 + H) / 2.0) * np.log(uk_rat) * 0.5 * H_U
+        cd_U[0] += 2.0 * uk_rat**((5.0 + H) / 2.0)
+        cd_U[3] += 2.0 * U_wake_end[0] * ((5.0 + H) / 2.0) * uk_rat**((3.0 + H) / 2.0) * (1.0 / Vinf) * uk_ue
         M.post.cd_U = cd_U
 
         Df = 0.0
@@ -470,12 +471,15 @@ def plot_results(M: SwiftFoil):
     mplot_boundary_layer(ax2, M)
 
     if M.post.rfile is not None:
+        parent = os.path.dirname(os.path.abspath(M.post.rfile))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         plt.savefig(M.post.rfile)
+    else:
+        plt.show()
+    plt.close(fig)
 
-    plt.show(block=(M.post.rfile is None))
-    plt.close()
-
-def plot_polar(results: List[dict], foil_name: str = "Airfoil"):
+def plot_polar(results: List[dict], foil_name: str = "Airfoil", rfile: Optional[str] = None):
     """Visualizes the results of a parametric sweep (Lift, Drag, and Moment Polars)."""
     if not results:
         return
@@ -512,8 +516,14 @@ def plot_polar(results: List[dict], foil_name: str = "Airfoil"):
     ax3.axhline(0, color='black', lw=1, alpha=0.5)
 
     plt.tight_layout()
-    plt.show()
-    plt.close()
+    if rfile is not None:
+        parent = os.path.dirname(os.path.abspath(rfile))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        plt.savefig(rfile)
+    else:
+        plt.show()
+    plt.close(fig)
 
 def get_offbody_velocity(M: SwiftFoil, target_x: float, target_z: float) -> Tuple[float, float]:
     """
@@ -534,14 +544,20 @@ def export_results(M: SwiftFoil, filepath: str):
     Exports the exact global coefficients and nodal distributions to a file.
     Automatically detects format based on extension (.csv or .json).
     """
-    ext = filepath.split('.')[-1].lower()
+    ext = os.path.splitext(filepath)[1].lower().lstrip('.')
     if ext not in ['csv', 'json']:
-        print(f"[!] Warning: Unsupported export extension '.{ext}'. Defaulting to CSV.")
+        ext_disp = f"'.{ext}'" if ext else "empty extension"
+        print(f"[!] Warning: Unsupported export extension {ext_disp}. Defaulting to CSV.")
         ext = 'csv'
+
+    parent = os.path.dirname(os.path.abspath(filepath))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
 
     # 1. Structure the Global Scalars
     globals_data = {
         "Airfoil": M.geom.name,
+        "Solver": getattr(M.post, "solver_source", "IBL" if M.oper.viscous else "Inviscid"),
         "Nodes_Airfoil": M.foil.N,
         "Nodes_Wake": M.wake.N if M.oper.viscous else 0,
         "Alpha_deg": round(M.oper.alpha, 6),

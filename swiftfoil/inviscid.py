@@ -93,13 +93,16 @@ def _panel_linvortex_velocity_njit(Xj: np.ndarray, xi: np.ndarray, onmid: bool) 
         ug1, ug2 = 0.25, 0.25
         wg1, wg2 = -1.0 / (2.0 * np.pi), 1.0 / (2.0 * np.pi)
     else:
+        ep = 1e-9
+        r1_s = max(r1, ep)
+        r2_s = max(r2, ep)
         temp1 = (theta2 - theta1) / (2.0 * np.pi)
-        temp2 = (2.0 * z * np.log(r1 / r2) - 2.0 * x * (theta2 - theta1)) / (4.0 * np.pi * d)
+        temp2 = (2.0 * z * np.log(r1_s / r2_s) - 2.0 * x * (theta2 - theta1)) / (4.0 * np.pi * d)
         ug1 = temp1 + temp2
         ug2 = -temp2
-        
-        temp1 = np.log(r2 / r1) / (2.0 * np.pi)
-        temp2 = (x * np.log(r1 / r2) - d + z * (theta2 - theta1)) / (2.0 * np.pi * d)
+
+        temp1 = np.log(r2_s / r1_s) / (2.0 * np.pi)
+        temp2 = (x * np.log(r1_s / r2_s) - d + z * (theta2 - theta1)) / (2.0 * np.pi * d)
         wg1 = temp1 + temp2
         wg2 = -temp2
 
@@ -157,13 +160,16 @@ def _panel_linsource_stream_njit(Xj: np.ndarray, xi: np.ndarray) -> Tuple[float,
 def _panel_linsource_velocity_njit(Xj: np.ndarray, xi: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     t0, t1, n0, n1, x, z, d, r1, r2, theta1, theta2 = _panel_info_njit(Xj, xi)
 
-    temp1 = np.log(r1 / r2) / (2.0 * np.pi)
-    temp2 = (x * np.log(r1 / r2) - d + z * (theta2 - theta1)) / (2.0 * np.pi * d)
+    ep = 1e-9
+    r1_s = max(r1, ep)
+    r2_s = max(r2, ep)
+    temp1 = np.log(r1_s / r2_s) / (2.0 * np.pi)
+    temp2 = (x * np.log(r1_s / r2_s) - d + z * (theta2 - theta1)) / (2.0 * np.pi * d)
     ug1 = temp1 - temp2
     ug2 = temp2
-    
+
     temp1 = (theta2 - theta1) / (2.0 * np.pi)
-    temp2 = (-z * np.log(r1 / r2) + x * (theta2 - theta1)) / (2.0 * np.pi * d)
+    temp2 = (-z * np.log(r1_s / r2_s) + x * (theta2 - theta1)) / (2.0 * np.pi * d)
     wg1 = temp1 - temp2
     wg2 = temp2
 

@@ -40,9 +40,10 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from swiftfoil.core import SwiftFoil, compute_effective_ncrit
-from swiftfoil.geometry import analyze_geometry
+from swiftfoil.geometry import analyze_geometry, parse_coordinate_text, validate_naca_code
 from swiftfoil.inviscid import build_gamma
 from swiftfoil.postprocess import get_offbody_velocity
+from swiftfoil.utils import generate_sweep_values
 
 
 # ==============================================================================
@@ -63,20 +64,6 @@ def _in_streamlit_ctx() -> bool:
         return False
 
 
-def validate_naca_code(naca_code: str) -> str:
-    """Validate and normalize a NACA 4-digit or 5-digit designation string."""
-    cleaned = str(naca_code or "").strip().upper()
-    if cleaned.startswith("NACA"):
-        cleaned = cleaned[4:].strip()
-    if not cleaned.isdigit() or len(cleaned) not in (4, 5):
-        raise ValueError("NACA code must be a 4- or 5-digit designation (e.g., 2412 or 23012).")
-    if int(cleaned[-2:]) <= 0:
-        raise ValueError("NACA thickness digits (last two digits) must be greater than 00.")
-    if len(cleaned) == 5 and not (1 <= int(cleaned[1]) <= 5):
-        raise ValueError("For 5-digit NACA airfoils, the second digit must be between 1 and 5.")
-    return cleaned
-
-
 def parse_coordinate_file(uploaded_file: Any) -> Optional[np.ndarray]:
     """Parse airfoil coordinates from an uploaded file object, bytes, or text."""
     if uploaded_file is None:
@@ -88,55 +75,7 @@ def parse_coordinate_file(uploaded_file: Any) -> Optional[np.ndarray]:
     else:
         raw = str(uploaded_file).encode("utf-8")
 
-    text = raw.decode("utf-8", errors="replace")
-    coords = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        parts = stripped.split()
-        if len(parts) >= 2:
-            try:
-                coords.append([float(parts[0]), float(parts[1])])
-            except ValueError:
-                continue
-
-    # Detect and drop optional Lednicer point-count header row [N_up, N_lo]
-    if len(coords) >= 5:
-        n_up, n_lo = coords[0]
-        if (
-            n_up >= 5.0
-            and n_lo >= 5.0
-            and float(int(n_up)) == n_up
-            and float(int(n_lo)) == n_lo
-            and abs(len(coords) - 1 - (int(n_up) + int(n_lo))) <= 1
-        ):
-            coords = coords[1:]
-
-    return np.array(coords, dtype=np.float64).T if len(coords) >= 3 else None
-
-
-def generate_sweep_values(start: float, end: float, step: float, max_points: int = 2000) -> np.ndarray:
-    """Generate a numerically stable inclusive sweep sequence matching CLI conventions."""
-    s_val, e_val, d_val = float(start), float(end), float(step)
-    if d_val == 0.0 or abs(e_val - s_val) < 1e-9:
-        return np.array([round(s_val, 6)], dtype=np.float64)
-
-    # Align step sign with travel direction to avoid infinite or empty sequences
-    if (e_val - s_val) * d_val < 0.0:
-        d_val = -d_val
-
-    est_points = int(abs(e_val - s_val) / abs(d_val)) + 1
-    if est_points > max_points:
-        raise ValueError(f"Sweep produces {est_points} points (limit is {max_points}). Increase step size.")
-
-    vals = np.arange(s_val, e_val + d_val * 0.0001, d_val, dtype=np.float64).tolist()
-    if vals:
-        if (d_val > 0.0 and vals[-1] < e_val - 1e-7) or (d_val < 0.0 and vals[-1] > e_val + 1e-7):
-            vals.append(e_val)
-    else:
-        vals = [s_val]
-    return np.round(vals, decimals=6)
+    return parse_coordinate_text(raw.decode("utf-8", errors="replace"))
 
 
 def _effective_target(val: float, is_cl: bool) -> float:
@@ -165,10 +104,12 @@ def _configure_foil_params(M: SwiftFoil, params: Dict[str, Any], default_iter: i
 def _is_target_adherent(
     M: SwiftFoil, target: float, is_cl: bool, viscous: bool, alpha_tol: float, cl_tol: float
 ) -> bool:
-    """Check whether converged physics solution honors target Alpha/Cl and positive Cd."""
+    """Check whether converged solution honors target Alpha/Cl and positive Cd."""
     if not M.glob.conv:
         return False
     if getattr(M.post, "is_neural_result", False):
+        if is_cl and abs(float(M.post.cl) - float(target)) > max(0.15, cl_tol):
+            return False
         return True
     if viscous and M.post.cd <= 0.0:
         return False
@@ -1085,6 +1026,33 @@ _INT_CONFIG_KEYS = {"n_panels", "adapt_cycles"}
 _BOOL_CONFIG_KEYS = {"enable_flap", "viscous", "do_continuation"}
 _STR_CONFIG_KEYS = {"geom_source", "naca_code", "alpha_mode", "mach_mode", "re_mode"}
 
+_VALID_CHOICES = {
+    "geom_source": ("NACA 4/5 Digit", "CST Weights", "Upload Coordinates (.dat)"),
+    "alpha_mode": ("Single Point (Alpha)", "Single Point (Target Cl)", "Alpha Sweep", "Cl Sweep"),
+    "mach_mode": ("Single Point (Mach)", "Mach Sweep"),
+    "re_mode": ("Single Point (Reynolds)", "Reynolds Sweep"),
+}
+
+_WIDGET_BOUNDS = {
+    "n_panels": (60, 400),
+    "adapt_cycles": (0, 5),
+    "flap_hinge": (0.05, 0.95),
+    "flap_def": (-40.0, 40.0),
+    "ncrit": (1.0, 15.0),
+    "tu_val": (0.0, 0.2),
+    "ks_val": (0.0, 0.01),
+    "xtr_u": (0.0, 1.0),
+    "xtr_l": (0.0, 1.0),
+    "mach_val": (0.0, 0.85),
+    "mach_start": (0.0, 0.85),
+    "mach_end": (0.0, 0.85),
+    "mach_step": (0.01, 0.2),
+    "re_val": (1.0e3, 1.0e9),
+    "re_start": (1.0e3, 1.0e9),
+    "re_end": (1.0e3, 1.0e9),
+    "re_step": (0.0, 1.0e9),
+}
+
 
 def build_project_config(state: Dict[str, Any]) -> Dict[str, Any]:
     """Serialize current sidebar settings into a JSON-compatible project dict."""
@@ -1100,25 +1068,43 @@ def build_project_config(state: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def apply_project_config(state: Dict[str, Any], cfg: Dict[str, Any]) -> None:
-    """Restore sidebar widget keys in session state with strict Streamlit widget types."""
+    """Restore sidebar widget keys cleanly, clamping bounds so malformed JSON cannot crash widgets."""
     for key in CONFIG_WIDGET_KEYS:
         if key not in cfg or cfg[key] is None:
             continue
         val = cfg[key]
         if key in _INT_CONFIG_KEYS:
-            state[key] = int(round(float(val)))
+            fval = float(val)
+            if not np.isfinite(fval):
+                continue
+            iv = int(round(fval))
+            lo, hi = _WIDGET_BOUNDS[key]
+            state[key] = max(int(lo), min(int(hi), iv))
         elif key in _BOOL_CONFIG_KEYS:
             state[key] = bool(val)
         elif key in _STR_CONFIG_KEYS:
-            state[key] = str(val)
+            sval = str(val)
+            if key in _VALID_CHOICES and sval not in _VALID_CHOICES[key]:
+                continue
+            state[key] = sval
         else:
-            state[key] = float(val)
+            fval = float(val)
+            if not np.isfinite(fval):
+                continue
+            if key in _WIDGET_BOUNDS:
+                lo, hi = _WIDGET_BOUNDS[key]
+                fval = max(float(lo), min(float(hi), fval))
+            state[key] = fval
     if isinstance(cfg.get("cst_u"), list) and len(cfg["cst_u"]) == 4:
         for i, val in enumerate(cfg["cst_u"]):
-            state[f"cst_u_{i}"] = float(val)
+            fv = float(val)
+            if np.isfinite(fv):
+                state[f"cst_u_{i}"] = max(0.0, min(1.0, fv))
     if isinstance(cfg.get("cst_l"), list) and len(cfg["cst_l"]) == 4:
         for i, val in enumerate(cfg["cst_l"]):
-            state[f"cst_l_{i}"] = float(val)
+            fv = float(val)
+            if np.isfinite(fv):
+                state[f"cst_l_{i}"] = max(-1.0, min(0.0, fv))
 
 
 @st.cache_resource
@@ -1335,7 +1321,7 @@ def render_app() -> None:
                 flap_hinge, flap_def = None, 0.0
                 if enable_flap:
                     c1, c2 = st.columns(2)
-                    flap_hinge = c1.number_input("Hinge (x/c)", 0.0, 1.0, step=0.05, key="flap_hinge")
+                    flap_hinge = c1.number_input("Hinge (x/c)", 0.05, 0.95, step=0.05, key="flap_hinge")
                     flap_def = c2.number_input("Deflection (°)", -40.0, 40.0, step=1.0, key="flap_def")
 
             with st.expander("🌬️ Flow Physics & Environment", expanded=True):
@@ -1382,13 +1368,13 @@ def render_app() -> None:
                 st.markdown("**3. Reynolds Dimension**")
                 re_mode = st.selectbox("Re Mode", ["Single Point (Reynolds)", "Reynolds Sweep"], key="re_mode")
                 if re_mode == "Single Point (Reynolds)":
-                    re_val = st.number_input("Reynolds Value", format="%.2e", step=1e5, key="re_val")
+                    re_val = st.number_input("Reynolds Value", min_value=1.0e3, max_value=1.0e9, format="%.2e", step=1e5, key="re_val")
                     re_start = re_end = re_step = 0.0
                 else:
                     c1, c2, c3 = st.columns(3)
-                    re_start = c1.number_input("Start Re", format="%.2e", step=1e5, key="re_start")
-                    re_end = c2.number_input("End Re", format="%.2e", step=1e5, key="re_end")
-                    re_step = c3.number_input("Step Re", format="%.2e", step=1e5, key="re_step")
+                    re_start = c1.number_input("Start Re", min_value=1.0e3, max_value=1.0e9, format="%.2e", step=1e5, key="re_start")
+                    re_end = c2.number_input("End Re", min_value=1.0e3, max_value=1.0e9, format="%.2e", step=1e5, key="re_end")
+                    re_step = c3.number_input("Step Re", min_value=0.0, max_value=1.0e9, format="%.2e", step=1e5, key="re_step")
                     re_val = 0.0
 
                 is_single_point = ("Single" in alpha_mode) and ("Single" in mach_mode) and ("Single" in re_mode)
@@ -1485,14 +1471,20 @@ def render_app() -> None:
                 "reynolds": re_val,
             }
             st_prog, st_text = st.empty(), st.empty()
-            M = run_single_analysis(single_params, progress_callback=lambda txt, val: (st_text.text(txt), st_prog.progress(val)))
+            try:
+                M = run_single_analysis(single_params, progress_callback=lambda txt, val: (st_text.text(txt), st_prog.progress(val)))
+            except ValueError as exc:
+                st_prog.empty()
+                st_text.empty()
+                st.error(str(exc))
+                M = None
             st_prog.empty()
             st_text.empty()
-            if M.glob.conv:
+            if M is not None and M.glob.conv:
                 st.session_state.single_result = M
                 st.session_state.last_mode = "single"
                 st.success(f"✅ Solution Converged ({getattr(M.post, 'solver_source', 'IBL')}).")
-            else:
+            elif M is not None:
                 st.error("❌ Solver failed to converge at the requested operating condition.")
 
     if view_mode == "Run Analysis":

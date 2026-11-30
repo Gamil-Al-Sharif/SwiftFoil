@@ -174,25 +174,16 @@ def print_info(msg: str) -> None:
 
 def load_coordinate_file(filepath: str) -> np.ndarray:
     """
-    Safely loads airfoil coordinates from raw .dat/.txt files.
-    The Geometry engine later processes these to remove Selig/Lednicer anomalies.
+    Safely loads airfoil coordinates from raw .dat/.txt files (Selig, Lednicer, or MSES).
     """
-    coords = []
+    from .geometry import parse_coordinate_text
+
     try:
-        with open(filepath, "r") as f:
-            for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split()
-                if len(parts) >= 2:
-                    try:
-                        coords.append([float(parts[0]), float(parts[1])])
-                    except ValueError:
-                        print_warning(f"Skipping non-numeric line {line_num}: {line}")
-        if not coords:
-            raise ValueError("No valid coordinates found.")
-        return np.array(coords).T
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            coords = parse_coordinate_text(f.read())
+        if coords is None:
+            raise ValueError("No valid coordinate points found.")
+        return coords
     except Exception as e:
         print_error(f"Failed to load coordinate file '{filepath}': {e}")
         sys.exit(1)
@@ -204,6 +195,9 @@ def write_polar_csv(filepath: str, foil_name: str, results: List[dict]) -> None:
         print_warning("No converged results available to write to polar.")
         return
     try:
+        parent = os.path.dirname(os.path.abspath(filepath))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(filepath, "w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["# SWIFTFOIL AERODYNAMIC POLAR"])
@@ -390,7 +384,7 @@ PROFESSIONAL USAGE EXAMPLES:
         "-Tu", "--turbulence",
         type=float,
         default=0.0,
-        help="Free-stream turbulence intensity (e.g. 0.05 for 5%). Overrides --ncrit dynamically using Mack's relation.",
+        help="Free-stream turbulence intensity (e.g. 0.05 for 5%%). Overrides --ncrit dynamically using Mack's relation.",
     )
     phys_group.add_argument(
         "-ks", "--roughness",
@@ -699,6 +693,9 @@ def _sweep_worker(
     else:
         foil = SwiftFoil(naca=foil_kwargs["naca"], npanel=foil_kwargs["npanel"])
 
+    if getattr(base_args, "flap", None):
+        foil.geom_flap(np.array([base_args.flap[0], 0.0]), base_args.flap[1])
+
     foil.param.verb = 0
     foil.param.doplot = False
     foil.param.niglob = base_args.iter
@@ -706,6 +703,7 @@ def _sweep_worker(
     foil.param.Tu = base_args.turbulence
     foil.param.ks = base_args.roughness
     foil.param.xtr_upper, foil.param.xtr_lower = base_args.xtr[0], base_args.xtr[1]
+    foil.param.timeout = base_args.timeout
 
     base_alpha = base_args.alpha if base_args.alpha is not None else 0.0
     base_cl = base_args.cl
@@ -718,15 +716,18 @@ def _sweep_worker(
         foil.oper.initbl = (i == 0) or (not prev_conv)
         foil.oper.redowake = not foil.oper.initbl
 
-        run_a, run_c, run_r, run_m = base_alpha, base_cl, base_re, base_ma
+        if base_cl is not None:
+            run_a, run_c, run_r, run_m = None, float(base_cl), base_re, base_ma
+        else:
+            run_a, run_c, run_r, run_m = float(base_alpha), None, base_re, base_ma
         if sweep_mode == "alpha":
-            run_a, run_c = val, None
+            run_a, run_c = float(val), None
         elif sweep_mode == "cl":
-            run_a, run_c = 0.0, val
+            run_a, run_c = None, float(val)
         elif sweep_mode == "re":
-            run_r = val
+            run_r = float(val)
         elif sweep_mode == "mach":
-            run_m = val
+            run_m = float(val)
 
         if run_a == 0.0 and run_c is None:
             run_a = 0.001
@@ -748,7 +749,7 @@ def _sweep_worker(
         if not foil.glob.conv and visc_flag and (sweep_mode in ("alpha", "cl")):
             _retry_with_neural_init(foil, sweep_mode, nres_chunk, i)
 
-        if not foil.glob.conv and visc_flag:
+        if not foil.glob.conv and visc_flag and not getattr(base_args, "no_smart", False):
             try:
                 foil.solve(smart_step=True)
             except Exception:
@@ -798,15 +799,18 @@ def run_sweep(
         foil.oper.initbl = (i == 0) or (not prev_conv)
         foil.oper.redowake = not foil.oper.initbl
 
-        run_a, run_c, run_r, run_m = base_alpha, base_cl, base_re, base_ma
+        if base_cl is not None:
+            run_a, run_c, run_r, run_m = None, float(base_cl), base_re, base_ma
+        else:
+            run_a, run_c, run_r, run_m = float(base_alpha), None, base_re, base_ma
         if sweep_mode == "alpha":
-            run_a, run_c = val, None
+            run_a, run_c = float(val), None
         elif sweep_mode == "cl":
-            run_a, run_c = 0.0, val
+            run_a, run_c = None, float(val)
         elif sweep_mode == "re":
-            run_r = val
+            run_r = float(val)
         elif sweep_mode == "mach":
-            run_m = val
+            run_m = float(val)
 
         if run_a == 0.0 and run_c is None:
             run_a = 0.001
@@ -828,7 +832,7 @@ def run_sweep(
         if not foil.glob.conv and visc_flag and (sweep_mode in ("alpha", "cl")):
             _retry_with_neural_init(foil, sweep_mode, nres, i)
 
-        if not foil.glob.conv and visc_flag:
+        if not foil.glob.conv and visc_flag and not getattr(base_args, "no_smart", False):
             try:
                 foil.solve(smart_step=True)
             except Exception:
@@ -1185,6 +1189,8 @@ def run_parallel_sweep(
             temp_foil = SwiftFoil(
                 naca=foil_kwargs["naca"], npanel=foil_kwargs["npanel"]
             )
+        if getattr(base_args, "flap", None):
+            temp_foil.geom_flap(np.array([base_args.flap[0], 0.0]), base_args.flap[1])
         re_val = base_args.re if base_args.re > 0 else 1e5
         nres = _preseed_neural_polar(
             temp_foil, sweep_vals, sweep_mode, re_val, base_args.mach, base_args
@@ -1327,7 +1333,7 @@ def _run_multi_polar_pair(
         if not foil.glob.conv and visc_flag and nres is not None and inner_mode in ("alpha", "cl"):
             _retry_with_neural_init(foil, inner_mode, nres, i)
 
-        if not foil.glob.conv and visc_flag:
+        if not foil.glob.conv and visc_flag and not getattr(base_args, "no_smart", False):
             try:
                 foil.solve(smart_step=True)
             except Exception:
@@ -1513,6 +1519,37 @@ def main() -> None:
             "CLI Mode requires Geometry. Please specify --naca, --file, or --cst. (Use --gui for dashboard)."
         )
 
+    from .geometry import validate_naca_code
+    from .utils import generate_sweep_values
+
+    if args.naca:
+        try:
+            args.naca = validate_naca_code(args.naca)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.panels < 4:
+        parser.error("--panels must be >= 4.")
+    if args.flap and not (0.0 <= float(args.flap[0]) <= 1.0):
+        parser.error("--flap X_HINGE must lie within [0.0, 1.0].")
+    if args.adapt < 0:
+        parser.error("--adapt cycles must be >= 0.")
+    if args.cores < 1:
+        parser.error("--cores must be >= 1.")
+    if args.iter < 1:
+        parser.error("--iter must be >= 1.")
+    if args.timeout <= 0:
+        parser.error("--timeout must be > 0.")
+    if not (0.0 <= float(args.mach) < 1.0):
+        parser.error(f"--mach must lie in subsonic range [0.0, 1.0) (got {args.mach}).")
+    if args.re < 0.0:
+        parser.error("--re must be >= 0.")
+    if args.ncrit <= 0.0:
+        parser.error("--ncrit must be > 0.")
+    if args.turbulence < 0.0 or args.roughness < 0.0:
+        parser.error("--turbulence (-Tu) and --roughness (-ks) must be >= 0.")
+    if not (0.0 <= float(args.xtr[0]) <= 1.0 and 0.0 <= float(args.xtr[1]) <= 1.0):
+        parser.error("--xtr TOP BOTTOM must lie within [0.0, 1.0].")
+
     if not args.quiet:
         print_swiftfoil_banner()
 
@@ -1603,21 +1640,24 @@ def main() -> None:
         parser.error("argument --cseq: not allowed with argument --aseq")
 
     def generate_sweep(seq):
-        start, end, step = float(seq[0]), float(seq[1]), float(seq[2])
-        if step == 0.0:
-            return np.array([start])
-        vals = np.arange(start, end + step * 0.0001, step).tolist()
-        if vals:
-            if (step > 0 and vals[-1] < end - 1e-7) or (step < 0 and vals[-1] > end + 1e-7):
-                vals.append(end)
-        else:
-            vals = [start]
-        return np.round(vals, decimals=6)
+        try:
+            return generate_sweep_values(seq[0], seq[1], seq[2], max_points=5000)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     active_seqs = [
         name for name, flag in [("alpha", args.aseq), ("cl", args.cseq), ("mach", args.mseq), ("re", args.rseq)]
         if flag is not None
     ]
+
+    if args.mseq is not None:
+        m_chk = generate_sweep(args.mseq)
+        if np.any(m_chk < 0.0) or np.any(m_chk >= 1.0):
+            parser.error("--mseq values must lie in subsonic range [0.0, 1.0).")
+    if args.rseq is not None:
+        r_chk = generate_sweep(args.rseq)
+        if np.any(r_chk <= 0.0):
+            parser.error("--rseq values must be strictly > 0.")
 
     if len(active_seqs) == 1:
         sweep_mode = active_seqs[0]
@@ -1655,14 +1695,16 @@ def main() -> None:
         if (args.plot or args.output) and polar_results:
             from .postprocess import plot_polar
 
-            plot_polar(polar_results, foil_name=foil.geom.name)
+            plot_polar(polar_results, foil_name=foil.geom.name, rfile=args.output)
 
     elif len(active_seqs) >= 2:
-        inner_mode = "cl" if args.cseq is not None else "alpha"
+        inner_mode = "cl" if (args.cseq is not None or (args.aseq is None and args.cl is not None)) else "alpha"
         if args.cseq is not None:
             inner_vals = generate_sweep(args.cseq)
         elif args.aseq is not None:
             inner_vals = generate_sweep(args.aseq)
+        elif args.cl is not None:
+            inner_vals = np.array([float(args.cl)])
         else:
             inner_vals = np.array([args.alpha if args.alpha is not None else 0.0])
 
@@ -1688,7 +1730,7 @@ def main() -> None:
         if (args.plot or args.output) and polar_results:
             from .postprocess import plot_polar
 
-            plot_polar(polar_results, foil_name=foil.geom.name)
+            plot_polar(polar_results, foil_name=foil.geom.name, rfile=args.output)
 
     else:
         # --------------------------------------------------------------------------

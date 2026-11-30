@@ -124,7 +124,9 @@ def init_thermo(M: SwiftFoil):
     else:
         M.param.muinf = 0.0
 
-    Minf = M.oper.Ma
+    Minf = float(M.oper.Ma)
+    if Minf < 0.0 or Minf >= 1.0:
+        raise ValueError(f"Mach number {Minf} is outside valid subsonic range [0.0, 1.0).")
     M.param.Minf = Minf
 
     if Minf > 0.0:
@@ -139,6 +141,10 @@ def init_thermo(M: SwiftFoil):
             * (((1.0 + 0.5 * gmi * Minf**2) / (1.0 + 0.5 * gmi)) ** (g / gmi) - 1.0)
         )
     else:
+        M.param.KTb = 1.0
+        M.param.KTl = 0.0
+        M.param.H0 = 0.0
+        M.param.cps = 0.0
         finf = 1.0
 
     M.param.mu0 = M.param.muinf / finf

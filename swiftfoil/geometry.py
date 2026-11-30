@@ -57,35 +57,100 @@ def cst_points(M, wu: list, wl: list, dz_te: float = 0.0):
 # 2. COORDINATE AUTO-HEALER & SINGULARITY BLUNTER
 # ============================================================================
 
+def validate_naca_code(naca_code: str) -> str:
+    """Validate and normalize a NACA 4-digit or 5-digit designation string."""
+    cleaned = str(naca_code or "").strip().upper()
+    if cleaned.startswith("NACA"):
+        cleaned = cleaned[4:].strip()
+    if not cleaned.isdigit() or len(cleaned) not in (4, 5):
+        raise ValueError("NACA code must be a 4- or 5-digit designation (e.g., 2412 or 23012).")
+    if int(cleaned[-2:]) <= 0:
+        raise ValueError("NACA thickness digits (last two digits) must be greater than 00.")
+    if len(cleaned) == 4 and int(cleaned[0]) > 0 and int(cleaned[1]) == 0:
+        raise ValueError("For cambered 4-digit NACA airfoils, the camber position digit must be 1-9.")
+    if len(cleaned) == 5 and not (1 <= int(cleaned[1]) <= 5):
+        raise ValueError("For 5-digit NACA airfoils, the second digit must be between 1 and 5.")
+    return cleaned
+
+
+def parse_coordinate_text(text: str):
+    """Parse Selig, Lednicer, or MSES coordinate text into a (2, N) float array."""
+    coords = []
+    for line in str(text).splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        # Accept strict 2-column (x, z) rows or pure 3-column (x, y, z) points;
+        # ignore 4-float MSES domain box headers and text/arrow annotation lines.
+        if len(parts) == 2 or len(parts) == 3:
+            try:
+                vals = [float(p) for p in parts]
+            except ValueError:
+                continue
+            if all(np.isfinite(vals)):
+                coords.append([vals[0], vals[1]])
+
+    if len(coords) >= 5:
+        n_up, n_lo = coords[0]
+        if (
+            n_up >= 5.0
+            and n_lo >= 5.0
+            and float(int(n_up)) == n_up
+            and float(int(n_lo)) == n_lo
+            and abs(len(coords) - 1 - (int(n_up) + int(n_lo))) <= 1
+        ):
+            coords = coords[1:]
+
+    return np.array(coords, dtype=np.float64).T if len(coords) >= 3 else None
+
+
 def set_coords(M, X: np.ndarray):
     """
     Preserves raw data to prevent Curvature Ringing (jagged Cp curves).
     Safely restructures formats, removes overlapping points, slices off fish-hooks,
     and applies a C1-continuous Smoothstep Trailing Edge Blunter to prevent Math crashes.
     """
-    if X.shape[0] > X.shape[1]: X = X.transpose()
+    X = np.asarray(X, dtype=np.float64).copy()
+    if X.ndim != 2 or min(X.shape) < 2 or max(X.shape) < 4:
+        raise ValueError("Coordinate array must contain at least 4 valid (x, z) points.")
+    if X.shape[0] > X.shape[1]:
+        X = X.transpose()
+    if X.shape[0] != 2:
+        X = X[:2, :]
+    if not np.all(np.isfinite(X)):
+        raise ValueError("Coordinate array contains NaN or Inf values.")
 
     # 1. Normalize chord strictly to [0.0, 1.0]
-    x_min, x_max = np.min(X[0, :]), np.max(X[0, :])
+    x_min, x_max = float(np.min(X[0, :])), float(np.max(X[0, :]))
+    if x_max - x_min <= 1e-9:
+        raise ValueError("Airfoil coordinates have zero chord length (x_max == x_min).")
     X[0, :] = (X[0, :] - x_min) / (x_max - x_min)
     X[1, :] = X[1, :] / (x_max - x_min)
 
-    # 2. Split at LE (Handles all raw .dat anomalies)
+    # 2. Split at LE (Handles genuine Lednicer jump vs Selig wraps cleanly)
     dx = np.diff(X[0, :])
     jumps = np.where(dx < -0.4)[0]
-    
+
+    use_jump_split = False
     if len(jumps) == 1:
-        split = jumps[0] + 1
-        part1 = X[:, :split]
-        part2 = X[:, split:]
-    else:
-        le_idx = np.argmin(X[0, :])
-        part1 = X[:, :le_idx+1]
+        split = int(jumps[0]) + 1
+        if split >= 4 and (X.shape[1] - split) >= 4:
+            p1, p2 = X[:, :split], X[:, split:]
+            if abs(p1[0, -1] - p1[0, 0]) > 0.3 and abs(p2[0, -1] - p2[0, 0]) > 0.3:
+                use_jump_split = True
+                part1, part2 = p1, p2
+
+    if not use_jump_split:
+        le_idx = int(np.argmin(X[0, :]))
+        part1 = X[:, :le_idx + 1]
         part2 = X[:, le_idx:]
 
     # Force LE -> TE direction
-    if part1[0, 0] > part1[0, -1]: part1 = np.fliplr(part1)
-    if part2[0, 0] > part2[0, -1]: part2 = np.fliplr(part2)
+    if part1[0, 0] > part1[0, -1]:
+        part1 = np.fliplr(part1)
+    if part2[0, 0] > part2[0, -1]:
+        part2 = np.fliplr(part2)
 
     # 3. Clean and De-Hook Raw Data
     def clean_surface(p):
@@ -93,9 +158,7 @@ def set_coords(M, X: np.ndarray):
         xc, yc = [x[0]], [y[0]]
         max_x = x[0]
         for i in range(1, len(x)):
-            # Drop identical overlapping points (prevents NaN splines)
             dist = np.sqrt((x[i] - xc[-1])**2 + (y[i] - yc[-1])**2)
-            # Slices off backward-bending fish-hooks safely
             if dist > 1e-5 and x[i] >= max_x - 1e-4:
                 xc.append(x[i])
                 yc.append(y[i])
@@ -104,6 +167,8 @@ def set_coords(M, X: np.ndarray):
 
     x1, y1 = clean_surface(part1)
     x2, y2 = clean_surface(part2)
+    if len(x1) < 2 or len(x2) < 2:
+        raise ValueError("Degenerate airfoil geometry: each surface requires at least 2 distinct points.")
 
     # 4. Identify Top and Bottom mathematically
     if np.mean(y1) > np.mean(y2):
@@ -112,13 +177,11 @@ def set_coords(M, X: np.ndarray):
         xu, yu, xl, yl = x2, y2, x1, y1
 
     # 5. Stagnation Singularity Blunter (Applied directly to RAW points)
-    # If the TE is sharp, pry it open by 0.2% chord to prevent Velocity=0 math crashes.
     gap = yu[-1] - yl[-1]
     min_gap = 0.002
-    
+
     if gap < min_gap:
         diff = (min_gap - gap) / 2.0
-        # Blend the opening smoothly over the rear 30% of the chord
         for i in range(len(xu)):
             if xu[i] > 0.7:
                 blend = (xu[i] - 0.7) / 0.3
@@ -205,6 +268,7 @@ def set_coords(M, X: np.ndarray):
 
 
 def naca_points(M, digits: str):
+    digits = validate_naca_code(digits)
     M.geom.name = 'NACA ' + digits
     te = 1.5
     f = np.linspace(0, 1, 101)
@@ -344,32 +408,48 @@ def mgeom_derotate(M):
 
 def space_geom(dx0: float, L: float, Np: int) -> np.ndarray:
     assert Np > 1, 'Need at least two points for geometric spacing.'
+    if Np == 2:
+        return np.array([0.0, float(L)], dtype=np.float64)
     N = Np - 1
-    d = L / dx0
+    d = L / max(dx0, 1e-12)
     a = N * (N - 1.0) * (N - 2.0) / 6.0
     b = N * (N - 1.0) / 2.0
     c = N - d
-    disc = max(b * b - 4.0 * a * c, 0.0)
-    r = 1 + (-b + np.sqrt(disc)) / (2 * a)
+    if abs(a) < 1e-12:
+        r = max(d - 1.0, 1e-6)
+    else:
+        disc = max(b * b - 4.0 * a * c, 0.0)
+        r = 1 + (-b + np.sqrt(disc)) / (2 * a)
     for k in range(10):
         R_val = r**N - 1 - d * (r - 1)
         R_r = N * r**(N - 1) - d
+        if abs(R_r) < 1e-15:
+            break
         dr = -R_val / R_r
-        if abs(dr) < 1e-6: break
+        if abs(dr) < 1e-6:
+            break
         r += dr
     intervals = dx0 * r**(np.arange(N))
     return np.concatenate(([0.0], np.cumsum(intervals)))
 
+
 def make_panels(M, npanel: int, stgt: np.ndarray = None):
+    npanel = int(npanel)
+    if npanel < 4:
+        raise ValueError(f"Panel count must be at least 4 (got {npanel}).")
     M._clear_solution()
     M.foil.x, M.foil.s, M.foil.t = spline_curvature(M.geom.xpoint, npanel + 1, 2.0, 0.1, stgt)
     M.foil.N = M.foil.x.shape[1]
 
+
 def TE_info(X: np.ndarray) -> Tuple[np.ndarray, float, float, float, float]:
-    t1 = (X[:, 0] - X[:, 1]) / norm2(X[:, 0] - X[:, 1])
-    t2 = (X[:, -1] - X[:, -2]) / norm2(X[:, -1] - X[:, -2])
+    n1 = max(float(norm2(X[:, 0] - X[:, 1])), 1e-12)
+    n2 = max(float(norm2(X[:, -1] - X[:, -2])), 1e-12)
+    t1 = (X[:, 0] - X[:, 1]) / n1
+    t2 = (X[:, -1] - X[:, -2]) / n2
     t = (t1 + t2) * 0.5
-    t /= norm2(t) 
+    nt = max(float(norm2(t)), 1e-12)
+    t /= nt 
     
     s = X[:, -1] - X[:, 0] 
     n_s = norm2(s)
@@ -531,30 +611,47 @@ def analyze_geometry(M) -> Dict[str, float]:
     else:
         upper_x, upper_y = path2_x, path2_y
         lower_x, lower_y = path1_x, path1_y
-    
+
+    def _dedup_strict_x(xs_in: np.ndarray, ys_in: np.ndarray, pick_max: bool) -> Tuple[np.ndarray, np.ndarray]:
+        out_x, out_y = [], []
+        for xv, yv in zip(xs_in, ys_in):
+            if not out_x or xv > out_x[-1] + 1e-12:
+                out_x.append(float(xv))
+                out_y.append(float(yv))
+            elif (yv > out_y[-1]) if pick_max else (yv < out_y[-1]):
+                out_y[-1] = float(yv)
+        return np.array(out_x), np.array(out_y)
+
+    upper_x, upper_y = _dedup_strict_x(upper_x, upper_y, pick_max=True)
+    lower_x, lower_y = _dedup_strict_x(lower_x, lower_y, pick_max=False)
+
     # Linear interpolation prevents spline-induced thickness overshoots
     s_fine = np.linspace(0, 1, 5000)
     u_interp = interp1d(upper_x, upper_y, kind='linear', fill_value="extrapolate")
     l_interp = interp1d(lower_x, lower_y, kind='linear', fill_value="extrapolate")
-    
+
     y_up_fine, y_lo_fine = u_interp(s_fine), l_interp(s_fine)
     thickness = y_up_fine - y_lo_fine
     camber = (y_up_fine + y_lo_fine) / 2.0
-    
+
     t_max_idx, c_max_idx = np.argmax(thickness), np.argmax(np.abs(camber))
     t_max, x_t_max = thickness[t_max_idx], s_fine[t_max_idx]
     c_max, x_c_max = camber[c_max_idx], s_fine[c_max_idx]
-    
+
     # PROFOIL Circle fit for Leading Edge Radius
-    x1, y1 = X[0, le_idx-1], X[1, le_idx-1]
-    x2, y2 = X[0, le_idx],   X[1, le_idx]
-    x3, y3 = X[0, le_idx+1], X[1, le_idx+1]
-    
-    D = 2 * (x1*(y2 - y3) + x2*(y3 - y1) + x3*(y1 - y2))
-    if abs(D) > 1e-12:
-        ux = ((x1**2 + y1**2)*(y2 - y3) + (x2**2 + y2**2)*(y3 - y1) + (x3**2 + y3**2)*(y1 - y2)) / D
-        uy = ((x1**2 + y1**2)*(x3 - x2) + (x2**2 + y2**2)*(x1 - x3) + (x3**2 + y3**2)*(x2 - x1)) / D
-        le_radius = np.sqrt((x1 - ux)**2 + (y1 - uy)**2)
-    else: le_radius = 0.0
+    if 0 < le_idx < X.shape[1] - 1:
+        x1, y1 = X[0, le_idx-1], X[1, le_idx-1]
+        x2, y2 = X[0, le_idx],   X[1, le_idx]
+        x3, y3 = X[0, le_idx+1], X[1, le_idx+1]
+
+        D = 2 * (x1*(y2 - y3) + x2*(y3 - y1) + x3*(y1 - y2))
+        if abs(D) > 1e-12:
+            ux = ((x1**2 + y1**2)*(y2 - y3) + (x2**2 + y2**2)*(y3 - y1) + (x3**2 + y3**2)*(y1 - y2)) / D
+            uy = ((x1**2 + y1**2)*(x3 - x2) + (x2**2 + y2**2)*(x1 - x3) + (x3**2 + y3**2)*(x2 - x1)) / D
+            le_radius = np.sqrt((x1 - ux)**2 + (y1 - uy)**2)
+        else:
+            le_radius = 0.0
+    else:
+        le_radius = 0.0
 
     return {"t_max": t_max, "x_t_max": x_t_max, "c_max": c_max, "x_c_max": x_c_max, "le_radius": le_radius}
