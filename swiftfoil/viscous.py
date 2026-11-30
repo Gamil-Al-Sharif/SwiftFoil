@@ -719,6 +719,7 @@ def _build_station_block_njit(
     xt_arr: np.ndarray,
     tran_idx_arr: np.ndarray,
     tran_count_arr: np.ndarray,
+    xi_trip: float = np.inf,
 ):
     ru_idx = ru_idx_arr[0]
     rx_idx = rx_idx_arr[0]
@@ -741,7 +742,7 @@ def _build_station_block_njit(
 
         if tran:
             Ri, Ri_U, Ri_x, xt = _residual_transition_njit(
-                param_tuple, xi_Ip, U_Ip, Aux_Ip, wake_flag
+                param_tuple, xi_Ip, U_Ip, Aux_Ip, wake_flag, xi_trip
             )
             xt_arr[tran_count] = xt
             tran_idx_arr[tran_count] = i
@@ -996,6 +997,7 @@ def build_glob_sys(M: SwiftFoil):
                 ru_idx = k
             ru_idx_arr[0] = ru_idx
 
+        xi_trip = _surface_trip_xi(M, si, xi)
         tran_count_arr[0] = 0
         _build_station_block_njit(
             param_tuple,
@@ -1019,6 +1021,7 @@ def build_glob_sys(M: SwiftFoil):
             xt_arr,
             tran_idx_arr,
             tran_count_arr,
+            xi_trip,
         )
 
         for k in range(tran_count_arr[0]):
@@ -1494,6 +1497,7 @@ def _residual_transition_njit(
     U: np.ndarray,
     Aux: np.ndarray,
     wake: bool,
+    xi_trip: float = np.inf,
 ):
     (
         Minf,
@@ -1525,87 +1529,144 @@ def _residual_transition_njit(
     x2 = x[1]
     dx = x2 - x1
 
+    damp1, damp1_U1 = _get_damp_njit(
+        U1, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit
+    )
+
+    # Check whether a geometric forced trip fires upstream of natural e^N transition
+    forced = False
+    sa_t = ncrit
     xt = x1 + 0.5 * dx
-    nNewton = 30
-    for iNewton in range(nNewton):
+    if xi_trip < 1e29 and xi_trip < x2:
+        xt_f = max(x1 + 1e-4 * dx, min(x2 - 1e-4 * dx, xi_trip))
+        w2_f = (xt_f - x1) / dx
+        w1_f = 1.0 - w2_f
+        Ut_f = w1_f * U1 + w2_f * U2
+        sa_t = w1_f * sa[0] + w2_f * sa[1]
+        if sa_t > ncrit:
+            sa_t = ncrit - 0.1
+        Ut_f[2] = sa_t
+        dxt_f = xt_f - x1
+        for _ in range(8):
+            dampt_f, dampt_f_Ut = _get_damp_njit(
+                Ut_f, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit
+            )
+            ramp = sa_t - sa[0] - 0.5 * dxt_f * (damp1 + dampt_f)
+            if abs(ramp) < 1e-11:
+                break
+            dramp = 1.0 - 0.5 * dxt_f * dampt_f_Ut[2]
+            if abs(dramp) < 1e-12:
+                dramp = 1e-12 if dramp >= 0.0 else -1e-12
+            sa_t -= ramp / dramp
+            Ut_f[2] = sa_t
+        if sa_t < ncrit:
+            forced = True
+            xt = xt_f
+
+    if forced:
         w2 = (xt - x1) / dx
         w1 = 1.0 - w2
         Ut = w1 * U1 + w2 * U2
-        Ut_xt = (U2 - U1) / dx
-        Ut[2] = ncrit
-        Ut_xt[2] = 0.0
+        xt_U1 = Z.copy()
+        xt_U2 = Z.copy()
+        # Geometric trip moves rigidly with the stagnation coordinate shift (xt = w1*x1 + w2*x2)
+        xt_x1 = w1
+        xt_x2 = w2
+        Ut_x1 = Z.copy()
+        Ut_x2 = Z.copy()
+        Ut_U1 = np.zeros((4, 4))
+        Ut_U2 = np.zeros((4, 4))
+        for i in range(4):
+            Ut_U1[i, i] = w1
+            Ut_U2[i, i] = w2
 
-        damp1, damp1_U1 = _get_damp_njit(
-            U1, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit
-        )
-        dampt, dampt_Ut = _get_damp_njit(
-            Ut, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit
-        )
-        dampt_Ut[2] = 0.0
+        Utl = Ut.copy()
+        Utl_U1 = Ut_U1.copy()
+        Utl_U2 = Ut_U2.copy()
+        Utl_x1 = Ut_x1.copy()
+        Utl_x2 = Ut_x2.copy()
+        Utl[2] = sa_t
+        Utl_U1[2, :] = Z
+        Utl_U2[2, :] = Z
+        Utl_x1[2], Utl_x2[2] = 0.0, 0.0
+    else:
+        nNewton = 30
+        for iNewton in range(nNewton):
+            w2 = (xt - x1) / dx
+            w1 = 1.0 - w2
+            Ut = w1 * U1 + w2 * U2
+            Ut_xt = (U2 - U1) / dx
+            Ut[2] = ncrit
+            Ut_xt[2] = 0.0
 
-        Rxt = ncrit - sa[0] - 0.5 * (xt - x1) * (damp1 + dampt)
-        Rxt_xt = -0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_xt)
+            dampt, dampt_Ut = _get_damp_njit(
+                Ut, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit
+            )
+            dampt_Ut[2] = 0.0
+
+            Rxt = ncrit - sa[0] - 0.5 * (xt - x1) * (damp1 + dampt)
+            Rxt_xt = -0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_xt)
+            denom_xt = Rxt_xt if abs(Rxt_xt) > 1e-10 else (-1e-10 if Rxt_xt <= 0 else 1e-10)
+            dxt = -Rxt / denom_xt
+
+            dmax = 0.2 * dx * (1.1 - iNewton / nNewton)
+            if abs(dxt) > dmax:
+                dxt = dxt * dmax / abs(dxt)
+            if abs(Rxt) < 1e-10:
+                break
+            if iNewton < nNewton:
+                xt += dxt
+                xt = max(x1 + 1e-4 * dx, min(x2 - 1e-4 * dx, xt))
+
+        Rxt_U_temp = (
+            -0.5 * (xt - x1) * np.concatenate((damp1_U1 + dampt_Ut * w1, dampt_Ut * w2))
+        )
+        Rxt_U = np.zeros(8)
+        for i in range(8):
+            Rxt_U[i] = Rxt_U_temp[i]
+        Rxt_U[2] -= 1.0
+
+        Ut_x1 = (U2 - U1) * (w2 - 1.0) / dx
+        Ut_x2 = (U2 - U1) * (-w2) / dx
+        Ut_x1[2] = 0.0
+        Ut_x2[2] = 0.0
+
+        Rxt_x1 = 0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_x1)
+        Rxt_x2 = -0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_x2)
+
         denom_xt = Rxt_xt if abs(Rxt_xt) > 1e-10 else (-1e-10 if Rxt_xt <= 0 else 1e-10)
-        dxt = -Rxt / denom_xt
+        xt_U = -Rxt_U / denom_xt
+        xt_U1, xt_U2 = xt_U[:4], xt_U[4:]
+        xt_x1, xt_x2 = -Rxt_x1 / denom_xt, -Rxt_x2 / denom_xt
 
-        dmax = 0.2 * dx * (1.1 - iNewton / nNewton)
-        if abs(dxt) > dmax:
-            dxt = dxt * dmax / abs(dxt)
-        if abs(Rxt) < 1e-10:
-            break
-        if iNewton < nNewton:
-            xt += dxt
-            xt = max(x1 + 1e-4 * dx, min(x2 - 1e-4 * dx, xt))
+        w2 = (xt - x1) / dx
+        w1 = 1.0 - w2
+        Ut_x1 = (U2 - U1) * (w2 - 1.0) / dx
+        Ut_x2 = (U2 - U1) * (-w2) / dx
+        Ut_x1[2], Ut_x2[2] = 0.0, 0.0
+        Ut_x1 += Ut_xt * xt_x1
+        Ut_x2 += Ut_xt * xt_x2
 
-    Rxt_U_temp = (
-        -0.5 * (xt - x1) * np.concatenate((damp1_U1 + dampt_Ut * w1, dampt_Ut * w2))
-    )
-    Rxt_U = np.zeros(8)
-    for i in range(8):
-        Rxt_U[i] = Rxt_U_temp[i]
-    Rxt_U[2] -= 1.0
+        Ut_U1 = np.zeros((4, 4))
+        for i in range(4):
+            Ut_U1[i, i] = w1
+        Ut_U1 += np.outer((U2 - U1), xt_U1) / dx
 
-    Ut_x1 = (U2 - U1) * (w2 - 1.0) / dx
-    Ut_x2 = (U2 - U1) * (-w2) / dx
-    Ut_x1[2] = 0.0
-    Ut_x2[2] = 0.0
+        Ut_U2 = np.zeros((4, 4))
+        for i in range(4):
+            Ut_U2[i, i] = w2
+        Ut_U2 += np.outer((U2 - U1), xt_U2) / dx
 
-    Rxt_x1 = 0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_x1)
-    Rxt_x2 = -0.5 * (xt - x1) * np.dot(dampt_Ut, Ut_x2)
+        Utl = Ut.copy()
+        Utl_U1 = Ut_U1.copy()
+        Utl_U2 = Ut_U2.copy()
+        Utl_x1 = Ut_x1.copy()
+        Utl_x2 = Ut_x2.copy()
 
-    denom_xt = Rxt_xt if abs(Rxt_xt) > 1e-10 else (-1e-10 if Rxt_xt <= 0 else 1e-10)
-    xt_U = -Rxt_U / denom_xt
-    xt_U1, xt_U2 = xt_U[:4], xt_U[4:]
-    xt_x1, xt_x2 = -Rxt_x1 / denom_xt, -Rxt_x2 / denom_xt
-
-    w2 = (xt - x1) / dx
-    w1 = 1.0 - w2
-    Ut_x1 = (U2 - U1) * (w2 - 1.0) / dx
-    Ut_x2 = (U2 - U1) * (-w2) / dx
-    Ut_x1[2], Ut_x2[2] = 0.0, 0.0
-    Ut_x1 += Ut_xt * xt_x1
-    Ut_x2 += Ut_xt * xt_x2
-
-    Ut_U1 = np.zeros((4, 4))
-    for i in range(4):
-        Ut_U1[i, i] = w1
-    Ut_U1 += np.outer((U2 - U1), xt_U1) / dx
-
-    Ut_U2 = np.zeros((4, 4))
-    for i in range(4):
-        Ut_U2[i, i] = w2
-    Ut_U2 += np.outer((U2 - U1), xt_U2) / dx
-
-    Utl = Ut.copy()
-    Utl_U1 = Ut_U1.copy()
-    Utl_U2 = Ut_U2.copy()
-    Utl_x1 = Ut_x1.copy()
-    Utl_x2 = Ut_x2.copy()
-
-    Utl[2] = ncrit
-    Utl_U1[2, :] = Z
-    Utl_U2[2, :] = Z
-    Utl_x1[2], Utl_x2[2] = 0.0, 0.0
+        Utl[2] = ncrit
+        Utl_U1[2, :] = Z
+        Utl_U2[2, :] = Z
+        Utl_x1[2], Utl_x2[2] = 0.0, 0.0
 
     Utt = Ut.copy()
     Utt_U1 = Ut_U1.copy()
@@ -1629,6 +1690,11 @@ def _residual_transition_njit(
     Rl, Rl_U, Rl_x = _residual_station_njit(
         param_tuple, x_l_arr, U_l_arr, Aux, False, False, False
     )
+    if forced:
+        # Forced trip decouples row 2 from e^N = ncrit; turbulent lag Rt[2] governs transition Ctau
+        Rl[2] = 0.0
+        Rl_U[2, :] = 0.0
+        Rl_x[2, :] = 0.0
 
     Rl_U1 = np.ascontiguousarray(Rl_U[:, :4])
     Rl_Utl = np.ascontiguousarray(Rl_U[:, 4:])
@@ -1895,7 +1961,7 @@ def _residual_transition_njit(
 
 
 def residual_transition(
-    M, param, x: np.ndarray, U: np.ndarray, Aux: np.ndarray, wake: bool
+    M, param, x: np.ndarray, U: np.ndarray, Aux: np.ndarray, wake: bool, xi_trip: float = np.inf
 ):
     param_tuple = (
         param.Minf,
@@ -1916,7 +1982,7 @@ def residual_transition(
         param.Dlr,
         param.SlagK,
     )
-    R, R_U, R_x, xt = _residual_transition_njit(param_tuple, x, U, Aux, wake)
+    R, R_U, R_x, xt = _residual_transition_njit(param_tuple, x, U, Aux, wake, xi_trip)
     M.vsol.xt = xt
     return R, R_U, R_x
 
@@ -2088,6 +2154,7 @@ def _march_bl_side_njit(
     use_nn_recovery: bool,
     thi: np.ndarray,
     Hi: np.ndarray,
+    xi_trip: float = np.inf,
 ) -> Tuple[int, float]:
     """JIT-compiled single-surface BL marching loop replacing Python per-station Newton."""
     Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, GB, GA, GC, CtauC, CtauE, _, _, _, _ = param_tuple
@@ -2146,7 +2213,7 @@ def _march_bl_side_njit(
                     M_fail = True
                 else:
                     R, R_U, _, xt_val = _residual_transition_njit(
-                        param_tuple, xi_Ip, U_Ip, Aux_Ip, wake_flag
+                        param_tuple, xi_Ip, U_Ip, Aux_Ip, wake_flag, xi_trip
                     )
                     M_fail = np.isnan(xt_val) or np.isnan(R[0]) or np.isnan(R[1]) or np.isnan(R[2])
                 if M_fail:
@@ -2279,7 +2346,7 @@ def _march_bl_side_njit(
                     U[1, i] = (U[1, i - 1] + U[0, i - 1] * rlen) / (1.0 + rlen)
 
         if not turb_flag and not tran:
-            if U[2, i] > ncrit:
+            if U[2, i] > ncrit or (xi_trip < 1e29 and xi[i] >= xi_trip):
                 tran = True
                 continue
         if tran:
@@ -2339,9 +2406,10 @@ def _run_thwaites_init(M: SwiftFoil) -> bool:
                 U[:, 0] = wake_init(M, ue[0])
                 turb_local[0] = True
 
+            xi_trip = _surface_trip_xi(M, side, xi)
             tran_idx, tran_xt = _march_bl_side_njit(
                 param_tuple, xi, U, Aux, ue, turb_local, wake_flag, side < 2,
-                i0, turb_flag, M.param.ncrit, False, empty_nn, empty_nn,
+                i0, turb_flag, M.param.ncrit, False, empty_nn, empty_nn, xi_trip,
             )
             M.vsol.turb[Is] = turb_local
             M.glob.U[:, Is] = U
@@ -2414,6 +2482,42 @@ def init_boundary_layer(M: SwiftFoil):
             pass
 
 
+def _compute_trip_xi(
+    foil_x0: np.ndarray,
+    Is,
+    xi_surf: np.ndarray,
+    xtr: float,
+) -> float:
+    """Map forced transition x/c location on surface ``Is`` to arc-length ``xi``."""
+    if xtr >= 1.0 or len(Is) < 2:
+        return np.inf
+    xs = foil_x0[Is]
+    i_min = int(np.argmin(xs))
+    x_le = float(xs[i_min])
+    # Match XFOIL XIFSET: if stagnation sits downstream of xtr on this side, forced trip does not apply
+    if xtr < x_le - 1e-3:
+        return np.inf
+    if xtr <= x_le:
+        if i_min + 1 < len(xi_surf):
+            return float(xi_surf[i_min] + 1e-4 * (xi_surf[i_min + 1] - xi_surf[i_min]))
+        return float(xi_surf[i_min])
+    for k in range(i_min + 1, len(xs)):
+        if xs[k] >= xtr:
+            dx_geom = xs[k] - xs[k - 1]
+            frac = (xtr - xs[k - 1]) / dx_geom if dx_geom > 1e-12 else 0.0
+            frac = max(0.0, min(1.0, frac))
+            return float(xi_surf[k - 1] + frac * (xi_surf[k] - xi_surf[k - 1]))
+    return np.inf
+
+
+def _surface_trip_xi(M: SwiftFoil, si: int, xi_surf: np.ndarray) -> float:
+    """Return surface-specific forced-trip arc-length ``xi`` for surface ``si`` (wake -> inf)."""
+    if si == 2:
+        return np.inf
+    xtr = M.param.xtr_lower if si == 0 else M.param.xtr_upper
+    return _compute_trip_xi(M.foil.x[0, :], M.vsol.Is[si], xi_surf, xtr)
+
+
 def store_transition(M: SwiftFoil, si: int, i: int):
     xt = M.vsol.xt
     i0, i1 = M.vsol.Is[si][i - 1], M.vsol.Is[si][i]
@@ -2441,14 +2545,16 @@ def update_transition(M: SwiftFoil):
         ilam0 = turb_indices[0] - 1 if len(turb_indices) > 0 else N - 1
 
         sa = M.glob.U[2, Is].copy()
+        xi = M.isol.xi[Is]
+        xi_trip = _surface_trip_xi(M, si, xi)
         ilam = march_amplification(M, si)
         ilam = max(0, min(N - 1, ilam))
 
         if ilam < ilam0:
-            # Transition moved upstream: check prior laminar front sa[ilam0]
-            # (M.glob.U[2, Is[ilam]] is mathematically <= ncrit after march_amplification)
+            # Forced trip shifted upstream due to stagnation movement must always update
+            forced_upstream = (xi_trip < 1e29) and (xi[ilam0] >= xi_trip)
             n_at_old_front = sa[ilam0] if (0 <= ilam0 < N) else 0.0
-            if n_at_old_front < M.param.ncrit + 0.05 and ilam0 - ilam <= 1:
+            if (not forced_upstream) and n_at_old_front < M.param.ncrit + 0.05 and ilam0 - ilam <= 1:
                 M.glob.U[2, Is] = sa[:]
                 continue
             sa0, _ = get_cttr(M.glob.U[:, Is[ilam + 1]], M.param, turb=True)
@@ -2497,6 +2603,8 @@ def _march_amplification_njit(
     turb: np.ndarray, # bool flags
     Minf: float, KTl: float, Vinf: float, H0: float, gam: float,
     rho0: float, mu0: float, Tsrat: float, ncrit: float,
+    i0: int = 0,
+    xi_trip: float = np.inf,
 ) -> int:
     """Issue 9 fix: Fully JIT-compiled amplification march.
     Old version dispatched get_damp+upwind from Python per station (~1.6ms/call).
@@ -2534,7 +2642,7 @@ def _march_amplification_njit(
                 dU = dU * dmax / abs(dU)
             U2[2] += dU
 
-        if U2[2] > ncrit:
+        if U2[2] > ncrit or (i > i0 and xi_trip < 1e29 and xi[i] >= xi_trip):
             break
         else:
             U[2, i] = U2[2]
@@ -2550,12 +2658,15 @@ def march_amplification(M: SwiftFoil, si: int) -> int:
     U_local = M.glob.U[:, Is].copy()   # writable local copy
     turb = np.asarray(M.vsol.turb[Is], dtype=np.bool_)
     xi = np.asarray(M.isol.xi[Is], dtype=np.float64)
+    i0 = 1 if si < 2 and len(xi) > 1 and xi[0] < 1e-8 * xi[-1] else 0
+    xi_trip = _surface_trip_xi(M, si, xi)
 
     p = M.param
     ilam = _march_amplification_njit(
         U_local, xi, turb,
         p.Minf, p.KTl, p.Vinf, p.H0, p.gam,
         p.rho0, p.mu0, p.Tsrat, p.ncrit,
+        i0, xi_trip,
     )
 
     # Write marched amplification factors back to global state

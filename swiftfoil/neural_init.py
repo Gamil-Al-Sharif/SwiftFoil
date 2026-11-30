@@ -381,6 +381,7 @@ def apply_neural_overlay(M, thwaites_success: bool = True, res: Optional[dict] =
         _march_bl_side_njit,
         _param_to_tuple,
         _stagnation_newton_njit,
+        _surface_trip_xi,
         stagpoint_move,
         store_transition,
         thwaites_init,
@@ -476,9 +477,10 @@ def apply_neural_overlay(M, thwaites_success: bool = True, res: Optional[dict] =
                 U[:, i0] = Ust
                 U[3, i0] = ue[i0]
 
+            xi_trip = _surface_trip_xi(M, side, xi)
             tran_idx, tran_xt = _march_bl_side_njit(
                 param_tuple, xi, U, Aux, ue, turb_local, wake_flag, side < 2,
-                i0, turb_flag, M.param.ncrit, not wake_flag, thi, Hi,
+                i0, turb_flag, M.param.ncrit, not wake_flag, thi, Hi, xi_trip,
             )
             M.vsol.turb[Is] = turb_local
             M.glob.U[:, Is] = U

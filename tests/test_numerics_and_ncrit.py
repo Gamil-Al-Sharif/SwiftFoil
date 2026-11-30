@@ -184,3 +184,89 @@ def test_neural_dna_cache_and_transpiration_guard(make_foil):
         ue_bal, _ = neural_init._solve_safe_transpiration_ue(f, interp, Nsys, 1.0)
         assert np.all(np.isfinite(ue_bal))
         assert np.max(np.abs(np.diff(ue_bal[: f.foil.N]) - np.diff(ueinv[: f.foil.N]))) <= 1.0 + 1e-6
+
+
+def test_forced_transition_xtr_trips_and_natural_override(make_foil):
+    """Forced transition trips (--xtr) must pin transition unless free e^N triggers upstream."""
+    # Baseline free transition at alpha=0 on NACA 2412 (Re=1e6) occurs near x/c ~ 0.65
+    free = make_foil("2412", Re=1e6, Ma=0.0, alpha=0.0)
+    free.solve()
+    assert free.glob.conv
+    assert free.vsol.Xt[1, 1] > 0.55
+    assert free.vsol.Xt[0, 1] > 0.55
+
+    # Symmetric forced trip at x/c = (0.30, 0.30) must move transition to 0.30 and increase Cd
+    trip30 = make_foil("2412", Re=1e6, Ma=0.0, alpha=0.0)
+    trip30.param.xtr_upper, trip30.param.xtr_lower = 0.30, 0.30
+    trip30.solve()
+    assert trip30.glob.conv
+    assert trip30.vsol.Xt[1, 1] == pytest.approx(0.30, abs=1e-3)
+    assert trip30.vsol.Xt[0, 1] == pytest.approx(0.30, abs=1e-3)
+    assert trip30.post.cd > free.post.cd + 0.0020
+
+    # Asymmetric forced trip (0.05, 0.50) at alpha=4 must pin upper at 0.05 and lower at 0.50
+    asym = make_foil("2412", Re=1e6, Ma=0.0, alpha=4.0)
+    asym.param.xtr_upper, asym.param.xtr_lower = 0.05, 0.50
+    asym.solve()
+    assert asym.glob.conv
+    assert asym.vsol.Xt[1, 1] == pytest.approx(0.05, abs=1e-3)
+    assert asym.vsol.Xt[0, 1] == pytest.approx(0.50, abs=1e-3)
+
+    # At alpha=10 with xtr_upper=0.30, natural e^N transition triggers well upstream (< 0.10)
+    hi = make_foil("2412", Re=1e6, Ma=0.0, alpha=10.0)
+    hi.param.xtr_upper, hi.param.xtr_lower = 0.30, 0.30
+    hi.solve()
+    assert hi.glob.conv
+    assert hi.vsol.Xt[1, 1] < 0.10
+    assert hi.vsol.Xt[0, 1] == pytest.approx(0.30, abs=1e-3)
+
+    # Matching XFOIL XIFSET: if stagnation moves past xtr on lower side (xtr=0.02 at alpha=12),
+    # _compute_trip_xi returns inf for lower side while upper surface still finds x/c=0.02.
+    xi_lo = viscous._surface_trip_xi(hi, 0, hi.isol.xi[hi.vsol.Is[0]])
+    xi_hi_lo = viscous._compute_trip_xi(hi.foil.x[0, :], hi.vsol.Is[0], hi.isol.xi[hi.vsol.Is[0]], 0.005)
+    assert np.isfinite(xi_lo)
+    assert np.isinf(xi_hi_lo)
+
+
+def test_forced_transition_residual_jacobian_finite_diff(make_foil):
+    """Analytic forced-trip transition Jacobians (R_U, R_x) must match central finite differences."""
+    foil = make_foil("2412", Re=1e6, Ma=0.0, alpha=0.0)
+    foil.param.xtr_upper, foil.param.xtr_lower = 0.30, 0.30
+    foil.solve()
+    assert foil.glob.conv
+
+    Is = np.asarray(foil.vsol.Is[1], dtype=np.int32)
+    xi_surf = foil.isol.xi[Is]
+    turb = foil.vsol.turb[Is]
+    tran_i = int(np.where(turb[:-1] ^ turb[1:])[0][0]) + 1
+    x_ip = np.array([xi_surf[tran_i - 1], xi_surf[tran_i]], dtype=np.float64)
+    U_ip = foil.glob.U[:, [Is[tran_i - 1], Is[tran_i]]].copy()
+    Aux_ip = np.zeros(2, dtype=np.float64)
+    pt = viscous._param_to_tuple(foil.param)
+    xi_trip = viscous._surface_trip_xi(foil, 1, xi_surf)
+
+    R0, R_U, R_x, xt = viscous._residual_transition_njit(pt, x_ip, U_ip, Aux_ip, False, xi_trip)
+    assert abs(xt - xi_trip) < 1e-5
+    assert R_U[2, 2] == pytest.approx(0.0, abs=1e-12)
+    # solve_coupled converges to global rms_res < 1.8e-4, leaving O(1e-6..1e-5) station residual
+    assert np.linalg.norm(R0) < 1e-4
+
+    eps_u = 1e-7
+    for col in range(8):
+        si_idx, r_idx = col // 4, col % 4
+        du = max(abs(U_ip[r_idx, si_idx]), 1e-3) * eps_u
+        Up = U_ip.copy()
+        Um = U_ip.copy()
+        Up[r_idx, si_idx] += du
+        Um[r_idx, si_idx] -= du
+        Rp, _, _, _ = viscous._residual_transition_njit(pt, x_ip, Up, Aux_ip, False, xi_trip)
+        Rm, _, _, _ = viscous._residual_transition_njit(pt, x_ip, Um, Aux_ip, False, xi_trip)
+        fd_col = (Rp - Rm) / (2.0 * du)
+        assert np.allclose(R_U[:, col], fd_col, rtol=1e-5, atol=1e-5)
+
+    # Stagnation-coordinate shift: x1, x2, and xi_trip shift equally
+    eps_x = 1e-7
+    Rp_x, _, _, _ = viscous._residual_transition_njit(pt, x_ip + eps_x, U_ip, Aux_ip, False, xi_trip + eps_x)
+    Rm_x, _, _, _ = viscous._residual_transition_njit(pt, x_ip - eps_x, U_ip, Aux_ip, False, xi_trip - eps_x)
+    fd_xsum = (Rp_x - Rm_x) / (2.0 * eps_x)
+    assert np.allclose(R_x[:, 0] + R_x[:, 1], fd_xsum, rtol=1e-5, atol=1e-6)
