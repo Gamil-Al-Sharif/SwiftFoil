@@ -35,7 +35,7 @@ import os
 import csv
 import json
 import numpy as np
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 # ==============================================================================
 # TERMINAL UI & COLORAMA SETUP
@@ -668,6 +668,128 @@ def _retry_with_neural_init(foil: SwiftFoil, mode: str, nres: Optional[dict], id
         foil.oper.use_neural = False
 
 
+def _resolve_sweep_targets(
+    val: float,
+    sweep_mode: str,
+    base_alpha: float,
+    base_cl: Optional[float],
+    base_re: float,
+    base_ma: float,
+) -> Tuple[Optional[float], Optional[float], float, float]:
+    """Resolve (alpha, cl, Re, Mach) operating targets for one sweep point."""
+    if base_cl is not None:
+        run_a, run_c, run_r, run_m = None, float(base_cl), base_re, base_ma
+    else:
+        run_a, run_c, run_r, run_m = float(base_alpha), None, base_re, base_ma
+
+    if sweep_mode == "alpha":
+        run_a, run_c = float(val), None
+    elif sweep_mode == "cl":
+        run_a, run_c = None, float(val)
+    elif sweep_mode == "re":
+        run_r = float(val)
+    elif sweep_mode == "mach":
+        run_m = float(val)
+
+    return run_a, run_c, run_r, run_m
+
+
+def _solve_sweep_point(
+    foil: SwiftFoil,
+    *,
+    val: float,
+    sweep_mode: str,
+    run_a: Optional[float],
+    run_c: Optional[float],
+    run_r: float,
+    run_m: float,
+    visc_flag: bool,
+    nres: Optional[dict],
+    idx: int,
+    prev_physics: bool,
+    no_smart: bool,
+    re_val: Optional[float] = None,
+    mach_val: Optional[float] = None,
+) -> Tuple[Optional[dict], bool]:
+    """Solve one sweep point using warm continuation strictly from converged physics states."""
+    foil.oper.initbl = not prev_physics
+    foil.oper.redowake = prev_physics
+
+    saved_state = None
+    if (
+        prev_physics
+        and visc_flag
+        and sweep_mode == "alpha"
+        and foil.glob.U.ndim == 2
+        and foil.glob.U.shape[1] == (foil.foil.N + foil.wake.N)
+    ):
+        saved_state = (
+            foil.glob.U.copy(),
+            foil.vsol.turb.copy(),
+            foil.vsol.Xt.copy(),
+            foil.vsol.ueinv_prev.copy() if hasattr(foil.vsol, "ueinv_prev") else None,
+            getattr(foil, "_last_conv_alpha", None),
+            getattr(foil, "_last_conv_cond", None),
+        )
+
+    if run_a == 0.0 and run_c is None:
+        run_a = 0.001
+    if run_c == 0.0 and run_a is None:
+        run_c = 0.0001
+
+    if run_c is not None:
+        if sweep_mode == "cl" and foil.oper.initbl and nres is not None and "target_alphas" in nres:
+            foil.oper.alpha = float(nres["target_alphas"][idx])
+        foil.setoper(cl=run_c, Re=run_r, Ma=run_m, visc=visc_flag)
+    else:
+        foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
+
+    try:
+        foil.solve(smart_step=False)
+    except Exception:
+        foil.glob.conv = False
+
+    if not foil.glob.conv and visc_flag and sweep_mode in ("alpha", "cl"):
+        _retry_with_neural_init(foil, sweep_mode, nres, idx)
+
+    if not foil.glob.conv and visc_flag and not no_smart:
+        if saved_state is not None:
+            (
+                foil.glob.U,
+                foil.vsol.turb,
+                foil.vsol.Xt,
+                saved_ueinv,
+                foil._last_conv_alpha,
+                foil._last_conv_cond,
+            ) = (
+                saved_state[0].copy(),
+                saved_state[1].copy(),
+                saved_state[2].copy(),
+                saved_state[3],
+                saved_state[4],
+                saved_state[5],
+            )
+            if saved_ueinv is not None:
+                foil.vsol.ueinv_prev = saved_ueinv.copy()
+            foil.glob.conv = True
+            foil.post.is_neural_result = False
+        try:
+            foil.solve(smart_step=True)
+        except Exception:
+            foil.glob.conv = False
+
+    display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
+    res = _build_sweep_result(
+        foil, display_val, sweep_mode, val, visc_flag, re_val=re_val, mach_val=mach_val
+    )
+    is_physics = bool(
+        res is not None
+        and foil.glob.conv
+        and not getattr(foil.post, "is_neural_result", False)
+    )
+    return res, is_physics
+
+
 def _sweep_worker(
     chunk: np.ndarray,
     foil_kwargs: dict,
@@ -709,58 +831,30 @@ def _sweep_worker(
     base_cl = base_args.cl
     base_re = base_args.re if base_args.re > 0 else 1e5
     base_ma = base_args.mach
+    no_smart = bool(getattr(base_args, "no_smart", False))
 
     results = []
-    prev_conv = False
+    prev_physics = False
     for i, val in enumerate(chunk):
-        foil.oper.initbl = (i == 0) or (not prev_conv)
-        foil.oper.redowake = not foil.oper.initbl
-
-        if base_cl is not None:
-            run_a, run_c, run_r, run_m = None, float(base_cl), base_re, base_ma
-        else:
-            run_a, run_c, run_r, run_m = float(base_alpha), None, base_re, base_ma
-        if sweep_mode == "alpha":
-            run_a, run_c = float(val), None
-        elif sweep_mode == "cl":
-            run_a, run_c = None, float(val)
-        elif sweep_mode == "re":
-            run_r = float(val)
-        elif sweep_mode == "mach":
-            run_m = float(val)
-
-        if run_a == 0.0 and run_c is None:
-            run_a = 0.001
-        if run_c == 0.0 and run_a is None:
-            run_c = 0.0001
-
-        if run_c is not None:
-            if sweep_mode == "cl" and foil.oper.initbl and nres_chunk is not None and "target_alphas" in nres_chunk:
-                foil.oper.alpha = float(nres_chunk["target_alphas"][i])
-            foil.setoper(cl=run_c, Re=run_r, Ma=run_m, visc=visc_flag)
-        else:
-            foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
-
-        try:
-            foil.solve(smart_step=False)
-        except Exception:
-            pass
-
-        if not foil.glob.conv and visc_flag and (sweep_mode in ("alpha", "cl")):
-            _retry_with_neural_init(foil, sweep_mode, nres_chunk, i)
-
-        if not foil.glob.conv and visc_flag and not getattr(base_args, "no_smart", False):
-            try:
-                foil.solve(smart_step=True)
-            except Exception:
-                pass
-
-        display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
-        res = _build_sweep_result(foil, display_val, sweep_mode, val, visc_flag)
+        run_a, run_c, run_r, run_m = _resolve_sweep_targets(
+            float(val), sweep_mode, base_alpha, base_cl, base_re, base_ma
+        )
+        res, prev_physics = _solve_sweep_point(
+            foil,
+            val=float(val),
+            sweep_mode=sweep_mode,
+            run_a=run_a,
+            run_c=run_c,
+            run_r=run_r,
+            run_m=run_m,
+            visc_flag=visc_flag,
+            nres=nres_chunk,
+            idx=i,
+            prev_physics=prev_physics,
+            no_smart=no_smart,
+        )
         if res is not None:
             results.append(res)
-
-        prev_conv = foil.glob.conv
 
     return results
 
@@ -782,6 +876,7 @@ def run_sweep(
     base_cl = base_args.cl
     base_re = base_args.re if base_args.re > 0 else 1e5
     base_ma = base_args.mach
+    no_smart = bool(getattr(base_args, "no_smart", False))
 
     has_flap = foil.geom.xzhinge is not None
     header = _sweep_header(has_flap, visc_flag, multi=False)
@@ -794,52 +889,25 @@ def run_sweep(
 
     nres = _preseed_neural_polar(foil, sweep_vals, sweep_mode, base_re, base_ma, base_args) if visc_flag else None
 
-    prev_conv = False
+    prev_physics = False
     for i, val in enumerate(sweep_vals):
-        foil.oper.initbl = (i == 0) or (not prev_conv)
-        foil.oper.redowake = not foil.oper.initbl
-
-        if base_cl is not None:
-            run_a, run_c, run_r, run_m = None, float(base_cl), base_re, base_ma
-        else:
-            run_a, run_c, run_r, run_m = float(base_alpha), None, base_re, base_ma
-        if sweep_mode == "alpha":
-            run_a, run_c = float(val), None
-        elif sweep_mode == "cl":
-            run_a, run_c = None, float(val)
-        elif sweep_mode == "re":
-            run_r = float(val)
-        elif sweep_mode == "mach":
-            run_m = float(val)
-
-        if run_a == 0.0 and run_c is None:
-            run_a = 0.001
-        if run_c == 0.0 and run_a is None:
-            run_c = 0.0001
-
-        if run_c is not None:
-            if sweep_mode == "cl" and foil.oper.initbl and nres is not None and "target_alphas" in nres:
-                foil.oper.alpha = float(nres["target_alphas"][i])
-            foil.setoper(cl=run_c, Re=run_r, Ma=run_m, visc=visc_flag)
-        else:
-            foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
-
-        try:
-            foil.solve(smart_step=False)
-        except Exception:
-            pass
-
-        if not foil.glob.conv and visc_flag and (sweep_mode in ("alpha", "cl")):
-            _retry_with_neural_init(foil, sweep_mode, nres, i)
-
-        if not foil.glob.conv and visc_flag and not getattr(base_args, "no_smart", False):
-            try:
-                foil.solve(smart_step=True)
-            except Exception:
-                pass
-
-        display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
-        res = _build_sweep_result(foil, display_val, sweep_mode, val, visc_flag)
+        run_a, run_c, run_r, run_m = _resolve_sweep_targets(
+            float(val), sweep_mode, base_alpha, base_cl, base_re, base_ma
+        )
+        res, prev_physics = _solve_sweep_point(
+            foil,
+            val=float(val),
+            sweep_mode=sweep_mode,
+            run_a=run_a,
+            run_c=run_c,
+            run_r=run_r,
+            run_m=run_m,
+            visc_flag=visc_flag,
+            nres=nres,
+            idx=i,
+            prev_physics=prev_physics,
+            no_smart=no_smart,
+        )
         if res is not None:
             row = _format_sweep_row(res, has_flap, visc_flag, multi=False)
             if res.get("solver") == "AeroMoE":
@@ -852,8 +920,6 @@ def run_sweep(
                 print(f"{Fore.RED} {val:6.3f} |    ---  | {val:8.4f} | -- FAILED TO CONVERGE --{Style.RESET_ALL}")
             else:
                 print(f"{Fore.RED} {val:6.3f} |  -- FAILED TO CONVERGE --{Style.RESET_ALL}")
-
-        prev_conv = foil.glob.conv
 
     foil.param.verb = orig_verb
     foil.param.doplot = orig_doplot
@@ -1311,41 +1377,23 @@ def _run_multi_polar_pair(
     )
 
     has_flap = foil.geom.xzhinge is not None
-    prev_conv = False
+    no_smart = bool(getattr(base_args, "no_smart", False))
+    prev_physics = False
     for i, val in enumerate(inner_vals):
-        foil.oper.initbl = (i == 0) or (not prev_conv)
-        foil.oper.redowake = not foil.oper.initbl
-
-        if inner_mode == "cl":
-            run_c = 0.0001 if val == 0.0 else float(val)
-            if foil.oper.initbl and nres is not None and "target_alphas" in nres:
-                foil.oper.alpha = float(nres["target_alphas"][i])
-            foil.setoper(cl=run_c, Re=float(re_val), Ma=float(mach_val), visc=visc_flag)
-        else:
-            run_a = 0.001 if val == 0.0 else float(val)
-            foil.setoper(alpha=run_a, Re=float(re_val), Ma=float(mach_val), visc=visc_flag)
-
-        try:
-            foil.solve(smart_step=False)
-        except Exception:
-            pass
-
-        if not foil.glob.conv and visc_flag and nres is not None and inner_mode in ("alpha", "cl"):
-            _retry_with_neural_init(foil, inner_mode, nres, i)
-
-        if not foil.glob.conv and visc_flag and not getattr(base_args, "no_smart", False):
-            try:
-                foil.solve(smart_step=True)
-            except Exception:
-                pass
-
-        display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
-        res = _build_sweep_result(
+        run_a, run_c = (None, float(val)) if inner_mode == "cl" else (float(val), None)
+        res, prev_physics = _solve_sweep_point(
             foil,
-            display_val,
-            inner_mode,
-            val,
-            visc_flag,
+            val=float(val),
+            sweep_mode=inner_mode,
+            run_a=run_a,
+            run_c=run_c,
+            run_r=float(re_val),
+            run_m=float(mach_val),
+            visc_flag=visc_flag,
+            nres=nres,
+            idx=i,
+            prev_physics=prev_physics,
+            no_smart=no_smart,
             re_val=float(re_val),
             mach_val=float(mach_val),
         )
@@ -1358,12 +1406,11 @@ def _run_multi_polar_pair(
                     print(row)
             results.append(res)
         elif live_print:
+            display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
             if inner_mode == "cl":
                 print(f"{Fore.RED} {re_val:9.2e} | {mach_val:5.3f} |    ---  | {display_val:8.4f} | -- FAILED TO CONVERGE --{Style.RESET_ALL}")
             else:
                 print(f"{Fore.RED} {re_val:9.2e} | {mach_val:5.3f} | {display_val:7.3f} |  -- FAILED TO CONVERGE --{Style.RESET_ALL}")
-
-        prev_conv = foil.glob.conv
 
     return results
 

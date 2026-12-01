@@ -94,3 +94,24 @@ def test_cli_custom_dat_cst_flap_adapt_and_json_export(tmp_path):
     p_adapt = _run_cli("-n", "2412", "-a", "4.0", "-r", "1e6", "--adapt", "1")
     assert "Activating Adaptive Curvature" in p_adapt.stdout
     assert "Solver:" in p_adapt.stdout
+
+
+def test_cli_aseq_coarse_post_stall_recovery():
+    """Coarse 1.0 deg step sweep past negative stall recovers IBL instead of staying locked in AeroMoE."""
+    import re
+
+    p = _run_cli("-n", "9412", "--aseq", "-5", "-10", "1", "-r", "1e6")
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    by_alpha = {}
+    for ln in p.stdout.splitlines():
+        clean = ansi_re.sub("", ln)
+        if "|" not in clean:
+            continue
+        parts = [c.strip() for c in clean.split("|")]
+        if len(parts) >= 9 and parts[0].lstrip("-").replace(".", "", 1).isdigit():
+            by_alpha[round(float(parts[1]), 2)] = (float(parts[2]), float(parts[3]), parts[8])
+
+    assert by_alpha[-6.0][2] == "IBL" and by_alpha[-6.0][1] < 0.016
+    assert by_alpha[-8.0][2] == "IBL" and by_alpha[-8.0][1] > 0.065
+    assert by_alpha[-9.0][2] == "IBL"
+    assert by_alpha[-10.0][2] == "IBL" and abs(by_alpha[-10.0][0] - 0.1407) < 0.005
