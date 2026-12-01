@@ -190,6 +190,7 @@ class SwiftFoil:
         self.glob, self.post, self.param = Glob(), Post(), Param()
         self._neural_geo_cache = {}
         self._last_conv_alpha: Optional[float] = None
+        self._exhausted_cliff_dirs: dict = {}
 
         from .geometry import set_coords, naca_points, cst_points
 
@@ -813,9 +814,31 @@ class SwiftFoil:
                         pass
             return None
 
+        def _cliff_key(a_val: float):
+            return (
+                round(float(self.oper.Re), 1),
+                round(float(self.oper.Ma), 4),
+                round(float(self.param.ncrit), 3),
+                round(float(self.param.xtr_upper), 4),
+                round(float(self.param.xtr_lower), 4),
+                1 if a_val >= 0.0 else -1,
+            )
+
+        ckey = _cliff_key(target_alpha)
+        prev_wall = self._exhausted_cliff_dirs.get(ckey)
+        wall_exhausted = (
+            prev_wall is not None
+            and abs(target_alpha) > abs(prev_wall) + 1.0
+            and (target_alpha * prev_wall >= 0.0)
+        )
+
         anchor_alpha = _try_seed_list(local_seeds)
         if anchor_alpha is not None:
+            self._exhausted_cliff_dirs.pop(ckey, None)
             base_established = True
+        elif wall_exhausted:
+            # Earlier sweep point already exhausted continuation + cliff-leap at this stall wall
+            base_established = False
         elif (
             saved_state is not None
             and abs(saved_state[0] - target_alpha) < abs(target_alpha) + 0.5
@@ -1292,7 +1315,8 @@ class SwiftFoil:
         self.param.verb = 0
         try:
             for use_nn in (True, False):
-                for leap_a in candidates:
+                pass_cands = candidates if use_nn else [a for a in candidates[:3] if abs(a) <= 14.5]
+                for leap_a in pass_cands:
                     test_a = 0.001 if abs(leap_a) < 1e-4 else leap_a
                     self.oper.givencl = False
                     self.oper.alpha = test_a
@@ -1478,6 +1502,16 @@ class SwiftFoil:
                             step = (1.0 if target_val > current_val else -1.0) * min(0.5, abs(target_val - current_val))
                             continue
                     if mode == "alpha" and self._apply_pure_neural_fallback(target_val):
+                        if at_wall and hasattr(self, "_exhausted_cliff_dirs"):
+                            ckey = (
+                                round(float(self.oper.Re), 1),
+                                round(float(self.oper.Ma), 4),
+                                round(float(self.param.ncrit), 3),
+                                round(float(self.param.xtr_upper), 4),
+                                round(float(self.param.xtr_lower), 4),
+                                1 if target_val >= 0.0 else -1,
+                            )
+                            self._exhausted_cliff_dirs[ckey] = float(current_val)
                         if self.param.verb > 0:
                             print(f"[!] Bisection stalled at {current_val:.2f} deg. Deploying AeroMoE_Net Fallback for {target_val} deg.")
                         current_val = target_val
@@ -1867,6 +1901,8 @@ class SwiftFoil:
     def _clear_solution(self):
 
         self._last_conv_alpha = None
+        if hasattr(self, "_exhausted_cliff_dirs") and isinstance(self._exhausted_cliff_dirs, dict):
+            self._exhausted_cliff_dirs.clear()
         if hasattr(self, "_neural_geo_cache") and isinstance(self._neural_geo_cache, dict):
             self._neural_geo_cache.clear()
         if hasattr(self.oper, "_cst_cache"):
