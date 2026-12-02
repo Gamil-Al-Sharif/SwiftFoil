@@ -220,6 +220,22 @@ def _get_Hs_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: float,
     return Hs, Hs_U
 
 @njit(cache=True)
+def _get_cflam_njit(Hk: float, Hk_U: np.ndarray, Ret: float, Ret_U: np.ndarray) -> Tuple[float, np.ndarray]:
+    """Calculates laminar skin friction coefficient and its Jacobian."""
+    if Hk < 5.5:
+        num = 0.0727 * (5.5 - Hk)**3 / (Hk + 1.0) - 0.07
+        num_Hk = 0.0727 * (3.0 * (5.5 - Hk)**2 / (Hk + 1.0) * (-1.0) - (5.5 - Hk)**3 / (Hk + 1.0)**2)
+    else:
+        num = 0.015 * (1.0 - 1.0 / (Hk - 4.5))**2 - 0.07
+        num_Hk = 0.015 * 2.0 * (1.0 - 1.0 / (Hk - 4.5)) / (Hk - 4.5)**2
+
+    Ret_safe = Ret if abs(Ret) > 1e-8 else (1e-8 if Ret >= 0.0 else -1e-8)
+    cf = num / Ret_safe
+    cf_U = num_Hk / Ret_safe * Hk_U - num / (Ret_safe * Ret_safe) * Ret_U
+    return cf, cf_U
+
+
+@njit(cache=True)
 def _get_cf_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: float, gam: float, rho0: float, mu0: float, Tsrat: float, turb: bool, wake: bool) -> Tuple[float, np.ndarray]:
     """Calculates cf = local skin friction coefficient and its Jacobian."""
     if wake:
@@ -267,16 +283,23 @@ def _get_cf_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: float,
         
         cf = (cf0 + 1.1e-4 * (dd - 1.0)) / Fc
         cf_U = (cf0_U + 1.1e-4 * dd_U) / Fc - cf / Fc * Fc_U
+
+        # Match XFOIL turbulent skin-friction floor smoothly without Ret->0 blowup
+        # Uses the same Ret >= exp(3.0) floor as bb >= 3.0 above for continuity.
+        Ret_fl = Ret
+        Ret_fl_U = Ret_U
+        if Ret_fl < 20.085536923187668:
+            Ret_fl = 20.085536923187668
+            Ret_fl_U = np.zeros_like(Ret_U)
+        cflam, cflam_U = _get_cflam_njit(Hk, Hk_U, Ret_fl, Ret_fl_U)
+        diff_cf = cf - cflam
+        denom = np.sqrt(diff_cf * diff_cf + 2.5e-11)  # smooth delta = 5e-6
+        w_t = 0.5 * (1.0 + diff_cf / denom)
+        w_l = 1.0 - w_t
+        cf = 0.5 * (cf + cflam + denom)
+        cf_U = w_t * cf_U + w_l * cflam_U
     else:  # Laminar
-        if Hk < 5.5:
-            num = 0.0727 * (5.5 - Hk)**3 / (Hk + 1.0) - 0.07
-            num_Hk = 0.0727 * (3.0 * (5.5 - Hk)**2 / (Hk + 1.0) * (-1.0) - (5.5 - Hk)**3 / (Hk + 1.0)**2)
-        else:
-            num = 0.015 * (1.0 - 1.0 / (Hk - 4.5))**2 - 0.07
-            num_Hk = 0.015 * 2.0 * (1.0 - 1.0 / (Hk - 4.5)) / (Hk - 4.5)**2
-            
-        cf = num / Ret
-        cf_U = num_Hk / Ret * Hk_U - num / Ret**2 * Ret_U
+        cf, cf_U = _get_cflam_njit(Hk, Hk_U, Ret, Ret_U)
 
     return cf, cf_U
 

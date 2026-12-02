@@ -5,7 +5,7 @@ import pytest
 from scipy import sparse
 from scipy.sparse.linalg import splu
 
-from swiftfoil import inviscid, neural_init, viscous
+from swiftfoil import boundary_layer as bl, inviscid, neural_init, viscous
 from swiftfoil.core import SwiftFoil, compute_effective_ncrit
 
 
@@ -270,3 +270,68 @@ def test_forced_transition_residual_jacobian_finite_diff(make_foil):
     Rm_x, _, _, _ = viscous._residual_transition_njit(pt, x_ip - eps_x, U_ip, Aux_ip, False, xi_trip - eps_x)
     fd_xsum = (Rp_x - Rm_x) / (2.0 * eps_x)
     assert np.allclose(R_x[:, 0] + R_x[:, 1], fd_xsum, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("mach", [0.0, 0.3])
+def test_turbulent_cf_laminar_floor_and_jacobians(make_foil, mach: float):
+    """Turbulent Cf must never drop below laminar Cf and must keep exact FD Jacobians."""
+    foil = make_foil("0012", Re=1e6, Ma=mach, alpha=0.0)
+    foil.solve(smart_step=False)
+    p = foil.param
+
+    for Hk_tgt in (1.5, 3.0, 3.35, 3.82, 5.9, 9.5):
+        for th in (5e-5, 5e-3):
+            U = np.array([th, Hk_tgt * th, 0.10, 1.1], dtype=np.float64)
+            cf_turb, cf_U = bl._get_cf_njit(
+                U, p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, True, False
+            )
+            cf_lam, _ = bl._get_cf_njit(
+                U, p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, False, False
+            )
+            cdi, cdi_U = bl._get_cDi_njit(
+                U, p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, True, False, p.GB
+            )
+
+            assert cf_turb >= cf_lam - 1e-15
+            if Hk_tgt >= 3.82 and th == 5e-3:
+                assert cf_turb > -2.5e-5  # guarded against old -2.2e-4 unfloored undershoot
+
+            fd_cf = np.zeros(4)
+            fd_cdi = np.zeros(4)
+            for j in range(4):
+                eps = 1e-8 * th if j < 2 else 1e-7 * max(1.0, abs(U[j]))
+                Up = U.copy()
+                Um = U.copy()
+                Up[j] += eps
+                Um[j] -= eps
+                cfp, _ = bl._get_cf_njit(
+                    Up, p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, True, False
+                )
+                cfm, _ = bl._get_cf_njit(
+                    Um, p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, True, False
+                )
+                cdp, _ = bl._get_cDi_njit(
+                    Up, p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, True, False, p.GB
+                )
+                cdm, _ = bl._get_cDi_njit(
+                    Um, p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, True, False, p.GB
+                )
+                fd_cf[j] = (cfp - cfm) / (2.0 * eps)
+                fd_cdi[j] = (cdp - cdm) / (2.0 * eps)
+
+            assert np.allclose(cf_U, fd_cf, rtol=1e-5, atol=1e-5)
+            assert np.allclose(cdi_U, fd_cdi, rtol=1e-5, atol=1e-5)
+
+
+def test_separated_post_cf_floor_on_coupled_stall(make_foil):
+    """Coupled post-stall NACA 0012 must keep floored post.cf at separated upper TE."""
+    foil = make_foil("0012", Re=1e6, Ma=0.0, alpha=10.0)
+    res = foil.run_alpha_sweep([10.0, 14.0, 16.0, 17.0, 18.0], verbose=False)
+    assert res[-1]["conv"] is True
+    assert res[-1]["source"] == "physics"
+
+    i0, i1 = foil.vsol.Is[0], foil.vsol.Is[1]
+    te_up = i1[-1] if np.mean(foil.foil.x[1, i1]) > np.mean(foil.foil.x[1, i0]) else i0[-1]
+    assert foil.post.Hk[te_up] > 8.0
+    assert -5e-5 < foil.post.cf[te_up] <= 0.0
+

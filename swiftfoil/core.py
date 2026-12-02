@@ -905,6 +905,43 @@ class SwiftFoil:
             current_alpha,
         )
 
+    def _snapshot_viscous_state(self):
+        """Capture viscous BL, transition, and stagnation-panel state for exact rollback."""
+        ue_p = self.vsol.ueinv_prev.copy() if len(self.vsol.ueinv_prev) else None
+        return (
+            self.glob.U.copy(),
+            self.vsol.turb.copy(),
+            self.vsol.Xt.copy(),
+            float(self.oper.alpha),
+            list(self.isol.Istag),
+            self.isol.sgnue.copy(),
+            self.isol.xi.copy(),
+            float(self.isol.sstag),
+            [list(s) for s in self.vsol.Is],
+            ue_p,
+        )
+
+    def _restore_viscous_state(self, ckpt) -> float:
+        """Restore a viscous checkpoint, rebuilding ue_m only when Istag shifted."""
+        from .inviscid import rebuild_ue_m
+
+        u_c, t_c, xt_c, a_c, istag_c, sgn_c, xi_c, sstag_c, is_c, uep_c = ckpt
+        istag_changed = list(self.isol.Istag) != istag_c
+        self.glob.U = u_c.copy()
+        self.vsol.turb = t_c.copy()
+        self.vsol.Xt = xt_c.copy()
+        self.isol.Istag = list(istag_c)
+        self.isol.sgnue = sgn_c.copy()
+        self.isol.xi = xi_c.copy()
+        self.isol.sstag = sstag_c
+        self.vsol.Is = [list(s) for s in is_c]
+        if uep_c is not None:
+            self.vsol.ueinv_prev = uep_c.copy()
+        if istag_changed:
+            rebuild_ue_m(self)
+            self.glob.realloc = True
+        return a_c
+
     def _bracket_and_polish_cl(
         self,
         target_cl: float,
@@ -919,9 +956,7 @@ class SwiftFoil:
         from .viscous import solve_viscous
 
         cur_a, cur_cl = float(anchor_alpha), float(anchor_cl)
-        cur_U = self.glob.U.copy()
-        cur_turb = self.vsol.turb.copy()
-        cur_Xt = self.vsol.Xt.copy()
+        cur_ckpt = self._snapshot_viscous_state()
         cur_nn = getattr(self, "_nn_init_applied", False)
 
         direction = 1.0 if target_cl > cur_cl else -1.0
@@ -930,11 +965,9 @@ class SwiftFoil:
         hit_cliff = False
         t0 = time.time()
 
-        def _polish(a_guess: float, U_guess: np.ndarray, turb_g: np.ndarray, xt_g: np.ndarray, used_nn: bool) -> bool:
+        def _polish(a_guess: float, ckpt, used_nn: bool) -> bool:
             for rlx in (0.6, 0.45):
-                self.glob.U = U_guess.copy()
-                self.vsol.turb = turb_g.copy()
-                self.vsol.Xt = xt_g.copy()
+                self._restore_viscous_state(ckpt)
                 self.oper.givencl = True
                 self.oper.cltgt = target_cl
                 self.oper.alpha = a_guess
@@ -960,7 +993,7 @@ class SwiftFoil:
             leaped = False
             eff_min_step = 0.2 if abs(cur_cl - target_cl) < 0.08 else min_step_a
             if abs(step_a) < eff_min_step:
-                # Try leaping across a separation/bubble cliff with a cold/NN solve
+                # Try leaping across a separation/bubble cliff (warm from cur_ckpt first, then cold/NN)
                 if cold_leaps >= 5:
                     break
                 cold_leaps += 1
@@ -975,21 +1008,23 @@ class SwiftFoil:
                     leap_targets.append(cur_a + direction * 5.0)
                 if leap_hint is not None and (leap_hint - cur_a) * direction >= 1.5:
                     leap_targets.append(float(leap_hint))
-                # If near negative stall cliff targeting low/zero Cl, include separated negative anchors to walk back up
                 if direction < 0 and target_cl <= 0.15 and cold_leaps >= 2:
                     for neg_anc in (-12.0, -13.0, -14.5, -16.0):
                         if neg_anc < cur_a - 0.5:
                             leap_targets.append(neg_anc)
                 leap_targets = list(dict.fromkeys(round(max(-20.0, min(24.0, a)), 3) for a in leap_targets if abs(a - cur_a) >= 0.5))
-                for leap_a in leap_targets:
-                    for use_nn in (False, True):
+                leap_attempts = [(False, False), (True, False), (True, True)]
+                for init_b, use_nn in leap_attempts:
+                    for leap_a in leap_targets:
+                        if not init_b:
+                            self._restore_viscous_state(cur_ckpt)
                         self.oper.givencl = False
                         self.oper.alpha = 0.001 if abs(leap_a) < 1e-5 else leap_a
-                        self.oper.initbl = True
+                        self.oper.initbl = init_b
                         self.oper.redowake = True
                         self.oper.use_neural = use_nn
-                        self.param.niglob = 90 if not use_nn else 65
-                        self.param.relax = orig_relax if not use_nn else 0.5
+                        self.param.niglob = max(110, orig_niglob) if not init_b else (90 if not use_nn else 65)
+                        self.param.relax = 0.55 if not init_b else (orig_relax if not use_nn else 0.5)
                         try:
                             solve_viscous(self)
                         except Exception:
@@ -1003,6 +1038,7 @@ class SwiftFoil:
                     if leaped:
                         break
                 if not leaped:
+                    self._restore_viscous_state(cur_ckpt)
                     break
                 step_a = direction * 1.0
             else:
@@ -1010,9 +1046,7 @@ class SwiftFoil:
                 if abs(next_a - cur_a) < 1e-4:
                     break
 
-                self.glob.U = cur_U.copy()
-                self.vsol.turb = cur_turb.copy()
-                self.vsol.Xt = cur_Xt.copy()
+                self._restore_viscous_state(cur_ckpt)
                 self.oper.givencl = False
                 self.oper.alpha = 0.001 if abs(next_a) < 1e-5 else next_a
                 self.oper.initbl = False
@@ -1027,18 +1061,14 @@ class SwiftFoil:
 
                 step_used_nn = cur_nn
                 if not self.glob.conv:
-                    self.glob.U = cur_U.copy()
-                    self.vsol.turb = cur_turb.copy()
-                    self.vsol.Xt = cur_Xt.copy()
+                    self._restore_viscous_state(cur_ckpt)
                     self.oper.alpha = cur_a
                     hit_cliff = True
                     step_a *= 0.5
                     continue
 
             new_cl = float(self.post.cl)
-            new_U = self.glob.U.copy()
-            new_turb = self.vsol.turb.copy()
-            new_Xt = self.vsol.Xt.copy()
+            new_ckpt = self._snapshot_viscous_state()
             steps_done += 1
 
             bracketed = (cur_cl - target_cl) * (new_cl - target_cl) <= 0.0 or abs(new_cl - target_cl) < 1e-3
@@ -1046,22 +1076,25 @@ class SwiftFoil:
                 dcl = new_cl - cur_cl
                 frac = float(np.clip((target_cl - cur_cl) / dcl, 0.0, 1.0)) if abs(dcl) > 1e-9 else 0.5
                 a_star = cur_a + frac * (next_a - cur_a)
+                cur_U = cur_ckpt[0]
+                new_U = new_ckpt[0]
                 U_blend = cur_U + frac * (new_U - cur_U)
                 U_blend[0, :] = np.maximum(U_blend[0, :], 1e-6)
                 U_blend[1, :] = np.maximum(U_blend[1, :], 1.05 * U_blend[0, :])
                 U_blend[2, :] = np.maximum(U_blend[2, :], 1e-5)
+                blend_ckpt = (U_blend,) + new_ckpt[1:]
 
                 candidates = (
-                    ((next_a, new_U, new_turb, new_Xt, step_used_nn),)
+                    ((next_a, new_ckpt, step_used_nn),)
                     if abs(next_a - cur_a) > 2.5
                     else (
-                        (a_star, U_blend, new_turb, new_Xt, step_used_nn or cur_nn),
-                        (next_a, new_U, new_turb, new_Xt, step_used_nn),
-                        (cur_a, cur_U, cur_turb, cur_Xt, cur_nn),
+                        (a_star, blend_ckpt, step_used_nn or cur_nn),
+                        (next_a, new_ckpt, step_used_nn),
+                        (cur_a, cur_ckpt, cur_nn),
                     )
                 )
-                for ag, ug, tg, xg, un in candidates:
-                    if _polish(ag, ug, tg, xg, un):
+                for ag, ck, un in candidates:
+                    if _polish(ag, ck, un):
                         self.param.niglob, self.param.relax = orig_niglob, orig_relax
                         return True
                 # If a wide leap jumped across a stall cliff into the opposite Cl side,
@@ -1074,7 +1107,7 @@ class SwiftFoil:
                 break
 
             cur_a, cur_cl = next_a, new_cl
-            cur_U, cur_turb, cur_Xt, cur_nn = new_U, new_turb, new_Xt, step_used_nn
+            cur_ckpt, cur_nn = new_ckpt, step_used_nn
             direction = 1.0 if target_cl > cur_cl else -1.0
             max_step_a = 0.5 if abs(cur_cl - target_cl) < 0.08 else (1.0 if (hit_cliff or abs(cur_a) >= 5.0) else 2.0)
             step_a = direction * min(max(abs(step_a), 0.25 if abs(cur_cl - target_cl) < 0.08 else 0.5) * (1.25 if not hit_cliff else 1.5), max_step_a)
@@ -1346,11 +1379,12 @@ class SwiftFoil:
         from .utils import vprint
 
         orig_niglob, orig_relax = self.param.niglob, self.param.relax
+        self.fail_count = 0
 
         # Establish Checkpoint
-        best_U = self.glob.U.copy()
-        best_turb = self.vsol.turb.copy()
-        best_alpha = self.oper.alpha
+        best_ckpt = self._snapshot_viscous_state()
+        best_U = best_ckpt[0]
+        best_alpha = best_ckpt[3]
 
         prev_U = None
         prev_val = None
@@ -1402,7 +1436,7 @@ class SwiftFoil:
                 self.param.niglob, self.param.relax = orig_niglob, orig_relax
 
             # --- HIGHER-ORDER PREDICTOR (LINEAR / QUADRATIC EXTRAPOLATION) ---
-            if prev_U is not None and abs(current_val - prev_val) > 1e-6:
+            if self.fail_count == 0 and prev_U is not None and abs(current_val - prev_val) > 1e-6:
                 if prev_prev_U is not None and abs(prev_val - prev_prev_val) > 1e-6:
                     # Quadratic Lagrangian Extrapolation
                     x0, x1, x2 = prev_prev_val, prev_val, current_val
@@ -1443,25 +1477,35 @@ class SwiftFoil:
                 self.glob.conv = False
 
             if self.glob.conv:
-                # SUCCESS: Advance checkpoint and expand step
-                prev_prev_val = prev_val
-                prev_val = current_val
-                prev_prev_U = prev_U
-                prev_U = best_U.copy()
-                if mode == "cl":
-                    prev_prev_alpha = prev_alpha
-                    prev_alpha = best_alpha
+                # Detect large displacement jump (stall cliff) so we don't extrapolate across it
+                cliff_jump = float(np.max(np.abs(self.glob.U[1, :] - best_U[1, :]))) > 0.03
+                if cliff_jump:
+                    prev_prev_val = prev_val = None
+                    prev_prev_U = prev_U = None
+                    prev_prev_alpha = prev_alpha = None
+                else:
+                    # SUCCESS: Advance checkpoint and expand step
+                    prev_prev_val = prev_val
+                    prev_val = current_val
+                    prev_prev_U = prev_U
+                    prev_U = best_U.copy()
+                    if mode == "cl":
+                        prev_prev_alpha = prev_alpha
+                        prev_alpha = best_alpha
 
                 current_val = next_val
-                best_U = self.glob.U.copy()
-                best_turb = self.vsol.turb.copy()
-                best_alpha = self.oper.alpha
-                step = np.sign(step) * min(abs(step) * 1.5, max_step)
+                best_ckpt = self._snapshot_viscous_state()
+                best_U = best_ckpt[0]
+                best_alpha = best_ckpt[3]
+                if cliff_jump:
+                    step = np.sign(step) * min(abs(step), 0.75)
+                else:
+                    step = np.sign(step) * min(abs(step) * 1.5, max_step)
                 self.fail_count = 0  # Reset fail count on success
             else:
-                # FAILED: Restore checkpoint and shrink step (DO NOT RE-SOLVE HERE)
-                self.glob.U = best_U.copy()
-                self.vsol.turb = best_turb.copy()
+                # FAILED: Restore full checkpoint (including Istag/Xt/Is) and shrink step
+                best_alpha = self._restore_viscous_state(best_ckpt)
+                best_U = best_ckpt[0]
 
                 if mode == "alpha":
                     self.oper.alpha = current_val
@@ -1490,9 +1534,9 @@ class SwiftFoil:
                         leap_a = self._leap_alpha_cliff(current_val, target_val, orig_niglob, orig_relax)
                         if leap_a is not None:
                             current_val = leap_a
-                            best_U = self.glob.U.copy()
-                            best_turb = self.vsol.turb.copy()
-                            best_alpha = self.oper.alpha
+                            best_ckpt = self._snapshot_viscous_state()
+                            best_U = best_ckpt[0]
+                            best_alpha = best_ckpt[3]
                             prev_U = prev_val = prev_prev_U = prev_prev_val = None
                             prev_alpha = prev_prev_alpha = None
                             _wall_hits = 0
