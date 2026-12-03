@@ -461,8 +461,11 @@ def run_single_analysis(
 def _preseed_neural_sweep(
     M: SwiftFoil, targets: np.ndarray, alpha_is_cl: bool, Re_val: float, Ma_val: float
 ) -> Optional[Dict[str, Any]]:
-    """Batch-evaluate AeroMoE_Net for sweep points to pre-seed initial alpha/BL states."""
-    from swiftfoil.neural_init import run_neural_inference
+    """Batch-evaluate AeroMoE_Net for sweep points when (Re, Mach) is in training domain."""
+    from swiftfoil.neural_init import is_neural_domain, run_neural_inference
+
+    if not is_neural_domain(float(Re_val), float(Ma_val)):
+        return None
 
     eff_ncrit = compute_effective_ncrit(M.param.ncrit, M.param.Tu, M.param.ks)
     try:
@@ -553,17 +556,35 @@ def run_multidim_analysis(
     inner_mode_str = "Cl" if alpha_is_cl else "Alpha"
     M_template = _template_from_params(params)
 
+    from swiftfoil.neural_init import is_neural_domain
+
     for m_val in mach_arr:
         for r_val in re_arr:
             M = clone_geometry_template(M_template)
             _configure_foil_params(M, params, default_iter=150)
-            nres = _preseed_neural_sweep(M, np.asarray(alpha_arr, dtype=float), alpha_is_cl, float(r_val), float(m_val)) if viscous else None
+            in_nn = is_neural_domain(float(r_val), float(m_val))
+            nres = _preseed_neural_sweep(M, np.asarray(alpha_arr, dtype=float), alpha_is_cl, float(r_val), float(m_val)) if (viscous and in_nn) else None
 
             prev_physics_conv = False
             for i, a_val in enumerate(alpha_arr):
                 eff_target = _effective_target(float(a_val), is_cl=alpha_is_cl)
                 M.oper.initbl = (i == 0) or (not prev_physics_conv)
                 M.oper.redowake = not M.oper.initbl
+
+                saved_ckpt = None
+                saved_last_cond = None
+                if (
+                    prev_physics_conv
+                    and viscous
+                    and M.glob.U.ndim == 2
+                    and M.glob.U.shape[1] == (M.foil.N + M.wake.N)
+                ):
+                    saved_ckpt = M._snapshot_viscous_state()
+                    saved_last_cond = (
+                        getattr(M, "_last_conv_alpha", None),
+                        getattr(M, "_last_conv_cond", None),
+                    )
+
                 M.glob.conv = False
 
                 if text_callback:
@@ -580,7 +601,7 @@ def run_multidim_analysis(
                         M.setoper(alpha=eff_target, Re=float(r_val), Ma=float(m_val), visc=viscous)
 
                     M.solve(smart_step=False)
-                    if not M.glob.conv and viscous and nres is not None:
+                    if not M.glob.conv and viscous and in_nn and nres is not None:
                         try:
                             if alpha_is_cl and "target_alphas" in nres:
                                 M.oper.alpha = float(nres["target_alphas"][i])
@@ -593,6 +614,15 @@ def run_multidim_analysis(
                             M.oper.use_neural = False
 
                     if not M.glob.conv and viscous:
+                        if saved_ckpt is not None:
+                            M._restore_viscous_state(saved_ckpt)
+                            M._last_conv_alpha, M._last_conv_cond = saved_last_cond
+                            M.glob.conv = True
+                            M.post.is_neural_result = False
+                            if alpha_is_cl:
+                                M.setoper(cl=eff_target, Re=float(r_val), Ma=float(m_val), visc=viscous)
+                            else:
+                                M.setoper(alpha=eff_target, Re=float(r_val), Ma=float(m_val), visc=viscous)
                         M.solve(smart_step=True)
                 except Exception:
                     M.glob.conv = False
@@ -600,7 +630,7 @@ def run_multidim_analysis(
                 is_neural = bool(getattr(M.post, "is_neural_result", False))
                 adherent = _is_target_adherent(M, eff_target, is_cl=alpha_is_cl, viscous=viscous, alpha_tol=0.1, cl_tol=0.01)
 
-                if not adherent and viscous:
+                if not adherent and viscous and in_nn:
                     ok = M._apply_pure_neural_cl_fallback(eff_target) if alpha_is_cl else M._apply_pure_neural_fallback(eff_target)
                     is_neural = bool(getattr(M.post, "is_neural_result", False))
                     adherent = bool(ok and M.glob.conv)

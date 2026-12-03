@@ -149,3 +149,55 @@ def test_naca9412_post_cliff_recovery_and_hysteresis(make_foil):
     assert up[-6.0]["cd"] > 0.045
     assert up[-6.0]["cl"] < dn[-6.0]["cl"] - 0.04
     assert up[-5.0]["solver"] in ("IBL", "IBL+NN") and up[-5.0]["cd"] < 0.015
+
+
+def test_extreme_low_re_ibl_without_aeromoe(make_foil):
+    """Extreme low-Re flows (Re=30, Re=300) must solve in IBL with non-negative wake gaps."""
+    for alpha, cl_ref in ((0.001, 0.0227), (-2.0, -0.0791), (-10.0, -0.4266)):
+        foil = make_foil("8412", Re=30.0, Ma=0.0, alpha=alpha)
+        foil.solve()
+        assert foil.glob.conv
+        assert not foil.post.is_neural_result
+        assert foil.post.solver_source == "IBL"
+        assert np.all(foil.vsol.wgap >= 0.0)
+        assert 0.75 < foil.post.cd < 0.95
+        assert abs(foil.post.cl - cl_ref) < 0.04
+
+    foil_camber = make_foil("9532", Re=300.0, Ma=0.0, alpha=-2.0)
+    foil_camber.solve()
+    assert foil_camber.glob.conv
+    assert not foil_camber.post.is_neural_result
+    assert foil_camber.post.solver_source == "IBL"
+    assert np.all(foil_camber.vsol.wgap >= 0.0)
+    assert foil_camber.post.cd > 0.20
+
+
+def test_extreme_high_re_ibl_without_aeromoe(make_foil):
+    """Extreme high-Re flows (Re=3e10) must transition near LE and converge in pure IBL."""
+    for alpha, cl_ref in ((0.001, 1.1001), (-2.0, 0.8648), (-10.0, -0.0915)):
+        foil = make_foil("9412", Re=3e10, Ma=0.0, alpha=alpha)
+        foil.solve()
+        assert foil.glob.conv
+        assert not foil.post.is_neural_result
+        assert foil.post.solver_source == "IBL"
+        assert foil.vsol.Xt[1, 1] < 0.06
+        assert abs(foil.post.cl - cl_ref) < 0.01
+        assert 0.0030 < foil.post.cd < 0.0046
+
+
+def test_aeromoe_out_of_domain_gate(make_foil):
+    """AeroMoE must return None / False outside [8e3, 3.5e7] x [0, 0.80] even with force_fallback=True."""
+    from swiftfoil.neural_init import is_neural_domain, run_neural_inference
+
+    foil = make_foil("8412", Re=30.0, Ma=0.0, alpha=-15.0)
+    for bad_re, bad_ma in ((30.0, 0.0), (300.0, 0.0), (3e10, 0.0), (1e6, 0.85)):
+        assert not is_neural_domain(bad_re, bad_ma)
+        res = run_neural_inference(
+            -5.0, bad_re, bad_ma, 9.0, 1.0, 1.0, foil.foil.x[0, :], foil.foil.x[1, :], force_fallback=True
+        )
+        assert res is None
+
+    foil.setoper(alpha=-15.0, Re=30.0, Ma=0.0, visc=True)
+    assert foil._apply_pure_neural_fallback(-15.0) is False
+    assert is_neural_domain(3e6, 0.0)
+

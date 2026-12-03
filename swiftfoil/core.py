@@ -191,6 +191,7 @@ class SwiftFoil:
         self._neural_geo_cache = {}
         self._last_conv_alpha: Optional[float] = None
         self._exhausted_cliff_dirs: dict = {}
+        self._exhausted_cliff_leaps: set = set()
 
         from .geometry import set_coords, naca_points, cst_points
 
@@ -692,30 +693,34 @@ class SwiftFoil:
         # Initializer supplies viscous Ue_bal, stagnation shift, and
         # separated turbulent states to help the Newton solver converge.
         # -------------------------------------------------------------
-        self.oper.use_neural = True
-        self.param.verb = 0
+        from .neural_init import is_neural_domain, run_neural_inference
 
-        # Try with adaptive relaxations while respecting user iteration budget
-        for relax_val, max_iter in [(0.65, max(100, orig_niglob)), (0.45, max(110, orig_niglob))]:
-            self.param.relax = relax_val
-            self.param.niglob = max_iter
-            try:
-                self.oper.initbl = True
-                solve_viscous(self)
-                if self.glob.conv:
-                    (
-                        self.oper.use_neural,
-                        self.param.verb,
-                        self.param.niglob,
-                        self.param.relax,
-                    ) = False, orig_verb, orig_niglob, orig_relax
-                    if orig_verb > 0:
-                        print(
-                            f"[+] Neural-Initialized Newton Solve Converged at {target_alpha} deg!"
-                        )
-                    return
-            except Exception:
-                pass
+        in_nn = is_neural_domain(self.oper.Re, self.oper.Ma)
+        if in_nn:
+            self.oper.use_neural = True
+            self.param.verb = 0
+
+            # Try with adaptive relaxations while respecting user iteration budget
+            for relax_val, max_iter in [(0.65, max(100, orig_niglob)), (0.45, max(110, orig_niglob))]:
+                self.param.relax = relax_val
+                self.param.niglob = max_iter
+                try:
+                    self.oper.initbl = True
+                    solve_viscous(self)
+                    if self.glob.conv:
+                        (
+                            self.oper.use_neural,
+                            self.param.verb,
+                            self.param.niglob,
+                            self.param.relax,
+                        ) = False, orig_verb, orig_niglob, orig_relax
+                        if orig_verb > 0:
+                            print(
+                                f"[+] Neural-Initialized Newton Solve Converged at {target_alpha} deg!"
+                            )
+                        return
+                except Exception:
+                    pass
 
         (
             self.oper.use_neural,
@@ -740,34 +745,34 @@ class SwiftFoil:
                 local_seeds.append(target_alpha + sign_alpha * d)
             local_seeds = list(dict.fromkeys(round(float(s), 4) for s in local_seeds))
 
-            # VECTORIZED Neural Scoring: Rank local seeds in ONE forward pass
-            try:
-                from .neural_init import run_neural_inference
-
-                batch_alphas = np.array([target_alpha] + local_seeds)
-                batch_res = run_neural_inference(
-                    batch_alphas,
-                    self.oper.Re,
-                    self.oper.Mach,
-                    self.param.ncrit,
-                    self.param.xtr_upper,
-                    self.param.xtr_lower,
-                    self.foil.x[0, :],
-                    self.foil.x[1, :],
-                    force_fallback=True,
-                    _geo_cache=self._neural_geo_cache,
-                )
-                target_cl = batch_res["CL"][0]
-                seed_cls = batch_res["CL"][1:]
-                local_seeds = [
-                    x[0]
-                    for x in sorted(
-                        [(s, abs(seed_cls[i] - target_cl)) for i, s in enumerate(local_seeds)],
-                        key=lambda x: x[1],
+            # VECTORIZED Neural Scoring: Rank local seeds in ONE forward pass when in domain
+            if in_nn:
+                try:
+                    batch_alphas = np.array([target_alpha] + local_seeds)
+                    batch_res = run_neural_inference(
+                        batch_alphas,
+                        self.oper.Re,
+                        self.oper.Ma,
+                        self.param.ncrit,
+                        self.param.xtr_upper,
+                        self.param.xtr_lower,
+                        self.foil.x[0, :],
+                        self.foil.x[1, :],
+                        force_fallback=True,
+                        _geo_cache=self._neural_geo_cache,
                     )
-                ]
-            except Exception:
-                pass
+                    if batch_res is not None:
+                        target_cl = batch_res["CL"][0]
+                        seed_cls = batch_res["CL"][1:]
+                        local_seeds = [
+                            x[0]
+                            for x in sorted(
+                                [(s, abs(seed_cls[i] - target_cl)) for i, s in enumerate(local_seeds)],
+                                key=lambda x: x[1],
+                            )
+                        ]
+                except Exception:
+                    pass
 
             if abs(target_alpha) > 5.0:
                 same_side_attach = round(float(np.sign(target_alpha) * 4.0), 3)
@@ -792,20 +797,23 @@ class SwiftFoil:
 
         base_established = False
         self.param.verb = 0
-        seed_niglob = min(max(orig_niglob, 70), 80)
+        seed_niglob = max(orig_niglob, 90)
         self.param.niglob = seed_niglob
         anchor_alpha = None
 
         def _try_seed_list(seed_list):
             for seed in seed_list:
-                order = [True, False] if abs(seed) >= 6.5 else [False, True]
+                if in_nn:
+                    order = [True, False] if abs(seed) >= 6.5 else [False, True]
+                else:
+                    order = [False]
                 for use_neural in order:
                     self.oper.alpha, self.oper.use_neural, self.oper.initbl = (
                         seed,
                         use_neural,
                         True,
                     )
-                    self.param.verb, self.param.relax = 0, 0.7
+                    self.param.verb, self.param.relax = 0, 0.7 if use_neural else orig_relax
                     try:
                         solve_viscous(self)
                         if self.glob.conv:
@@ -837,8 +845,22 @@ class SwiftFoil:
             self._exhausted_cliff_dirs.pop(ckey, None)
             base_established = True
         elif wall_exhausted:
-            # Earlier sweep point already exhausted continuation + cliff-leap at this stall wall
-            base_established = False
+            # Earlier sweep point hit a bifurcation wall; attempt a one-time leap past prev_wall
+            leap_tried = getattr(self, "_exhausted_cliff_leaps", None)
+            if leap_tried is None:
+                self._exhausted_cliff_leaps = set()
+                leap_tried = self._exhausted_cliff_leaps
+            if ckey not in leap_tried:
+                leap_a = self._leap_alpha_cliff(prev_wall, target_alpha, orig_niglob, orig_relax)
+                if leap_a is not None:
+                    self._exhausted_cliff_dirs.pop(ckey, None)
+                    anchor_alpha = leap_a
+                    base_established = True
+                else:
+                    leap_tried.add(ckey)
+                    base_established = False
+            else:
+                base_established = False
         elif (
             saved_state is not None
             and abs(saved_state[0] - target_alpha) < abs(target_alpha) + 0.5
@@ -1179,43 +1201,46 @@ class SwiftFoil:
             alpha_seed = 0.0
 
         alpha_guess = alpha_seed
-        try:
-            from .neural_init import run_neural_inference
+        from .neural_init import is_neural_domain, run_neural_inference
 
-            test_alphas = np.linspace(-18.0, 22.0, 161)
-            res_batch = run_neural_inference(
-                test_alphas,
-                self.oper.Re,
-                self.oper.Ma,
-                self.param.ncrit,
-                self.param.xtr_upper,
-                self.param.xtr_lower,
-                self.foil.x[0, :],
-                self.foil.x[1, :],
-                force_fallback=True,
-                cst_w_cache=self._get_cst_cache(),
-                _geo_cache=self._neural_geo_cache,
-            )
-            test_cls = np.asarray(res_batch["CL"], dtype=float)
-            test_cds = np.asarray(res_batch["CD"], dtype=float)
-            diff_cl = test_cls - target_cl
-            brackets = []
-            for ii in range(len(test_alphas) - 1):
-                if diff_cl[ii] * diff_cl[ii + 1] <= 0.0:
-                    avg_cd = 0.5 * (test_cds[ii] + test_cds[ii + 1])
-                    a_b = (
-                        np.interp(0.0, [diff_cl[ii], diff_cl[ii + 1]], [test_alphas[ii], test_alphas[ii + 1]])
-                        if diff_cl[ii] != diff_cl[ii + 1]
-                        else test_alphas[ii]
-                    )
-                    brackets.append((avg_cd, float(a_b)))
-            if brackets:
-                brackets.sort(key=lambda x: x[0])
-                alpha_guess = brackets[0][1]
-            else:
-                alpha_guess = float(test_alphas[int(np.argmin(np.abs(diff_cl)))])
-        except Exception:
-            pass
+        in_nn = is_neural_domain(self.oper.Re, self.oper.Ma)
+        if in_nn:
+            try:
+                test_alphas = np.linspace(-18.0, 22.0, 161)
+                res_batch = run_neural_inference(
+                    test_alphas,
+                    self.oper.Re,
+                    self.oper.Ma,
+                    self.param.ncrit,
+                    self.param.xtr_upper,
+                    self.param.xtr_lower,
+                    self.foil.x[0, :],
+                    self.foil.x[1, :],
+                    force_fallback=True,
+                    cst_w_cache=self._get_cst_cache(),
+                    _geo_cache=self._neural_geo_cache,
+                )
+                if res_batch is not None:
+                    test_cls = np.asarray(res_batch["CL"], dtype=float)
+                    test_cds = np.asarray(res_batch["CD"], dtype=float)
+                    diff_cl = test_cls - target_cl
+                    brackets = []
+                    for ii in range(len(test_alphas) - 1):
+                        if diff_cl[ii] * diff_cl[ii + 1] <= 0.0:
+                            avg_cd = 0.5 * (test_cds[ii] + test_cds[ii + 1])
+                            a_b = (
+                                np.interp(0.0, [diff_cl[ii], diff_cl[ii + 1]], [test_alphas[ii], test_alphas[ii + 1]])
+                                if diff_cl[ii] != diff_cl[ii + 1]
+                                else test_alphas[ii]
+                            )
+                            brackets.append((avg_cd, float(a_b)))
+                    if brackets:
+                        brackets.sort(key=lambda x: x[0])
+                        alpha_guess = brackets[0][1]
+                    else:
+                        alpha_guess = float(test_alphas[int(np.argmin(np.abs(diff_cl)))])
+            except Exception:
+                pass
 
         # -------------------------------------------------------------
         # PHASE 1: Direct coupled IBL in givencl=True mode
@@ -1243,23 +1268,24 @@ class SwiftFoil:
         # -------------------------------------------------------------
         # PHASE 1.5: Neural-initialized direct Newton in givencl=True mode
         # -------------------------------------------------------------
-        self.oper.givencl = True
-        self.oper.cltgt = target_cl
-        self.oper.use_neural = True
-        self.param.niglob = 45
-        self.param.relax = 0.5
-        self.oper.alpha = round(alpha_guess, 4)
-        self.oper.initbl = True
-        try:
-            solve_viscous(self)
-            if self.glob.conv and abs(self.post.cl - target_cl) < 1e-3:
-                self.oper.use_neural = False
-                self.param.verb, self.param.niglob, self.param.relax = orig_verb, orig_niglob, orig_relax
-                return
-        except Exception:
-            pass
-        self.oper.use_neural = False
-        self.param.relax = orig_relax
+        if in_nn:
+            self.oper.givencl = True
+            self.oper.cltgt = target_cl
+            self.oper.use_neural = True
+            self.param.niglob = 45
+            self.param.relax = 0.5
+            self.oper.alpha = round(alpha_guess, 4)
+            self.oper.initbl = True
+            try:
+                solve_viscous(self)
+                if self.glob.conv and abs(self.post.cl - target_cl) < 1e-3:
+                    self.oper.use_neural = False
+                    self.param.verb, self.param.niglob, self.param.relax = orig_verb, orig_niglob, orig_relax
+                    return
+            except Exception:
+                pass
+            self.oper.use_neural = False
+            self.param.relax = orig_relax
 
         if orig_verb > 0:
             print(f"[!] Direct solve failed. Activating Warm Alpha-Space Bracketing to Cl = {target_cl}...")
@@ -1283,14 +1309,15 @@ class SwiftFoil:
             anchor_seeds = [-6.0, -5.0, 0.001, -2.0, 2.0, 4.0]
         else:
             anchor_seeds = [0.001, 2.0, -2.0, 4.0, -4.0]
-        for use_nn in (False, True):
+        nn_modes = (False, True) if in_nn else (False,)
+        for use_nn in nn_modes:
             for seed in anchor_seeds:
                 self.oper.viscous = True
                 self.oper.givencl = False
                 self.oper.alpha = 0.001 if abs(seed) < 1e-5 else seed
                 self.oper.initbl = True
                 self.oper.use_neural = use_nn
-                self.param.niglob = 70
+                self.param.niglob = max(orig_niglob, 80)
                 self.param.relax = orig_relax if not use_nn else 0.5
                 try:
                     solve_viscous(self)
@@ -1330,6 +1357,7 @@ class SwiftFoil:
         orig_relax: float,
     ) -> Optional[float]:
         """Try hopping across a stall bifurcation onto an equilibrium branch beyond current_val."""
+        from .neural_init import is_neural_domain
         from .viscous import solve_viscous
 
         direction = 1.0 if target_val > current_val else -1.0
@@ -1343,28 +1371,40 @@ class SwiftFoil:
                 candidates.append(float(snapped))
         candidates = list(dict.fromkeys(candidates))[:5]
 
-        leap_niglob = min(max(orig_niglob, 70), 80)
+        leap_niglob = max(orig_niglob, 120)
+        in_nn = is_neural_domain(self.oper.Re, self.oper.Ma)
         saved_verb = self.param.verb
+        has_warm = (
+            self.glob.U.ndim == 2
+            and self.wake.N > 0
+            and self.glob.U.shape[1] == (self.foil.N + self.wake.N)
+        )
+        warm_ckpt = self._snapshot_viscous_state() if has_warm else None
         self.param.verb = 0
         try:
-            for use_nn in (True, False):
-                pass_cands = candidates if use_nn else [a for a in candidates[:3] if abs(a) <= 14.5]
-                for leap_a in pass_cands:
+            nn_modes = (True, False) if in_nn else (False,)
+            for use_nn in nn_modes:
+                for leap_a in candidates:
                     test_a = 0.001 if abs(leap_a) < 1e-4 else leap_a
-                    self.oper.givencl = False
-                    self.oper.alpha = test_a
-                    self.oper.initbl = True
-                    self.oper.redowake = True
-                    self.oper.use_neural = use_nn
-                    self.param.niglob = leap_niglob
-                    self.param.relax = 0.7 if use_nn else orig_relax
-                    try:
-                        solve_viscous(self)
-                    except Exception:
-                        self.glob.conv = False
-                    self.oper.use_neural = False
-                    if self.glob.conv:
-                        return float(test_a)
+                    # For pure IBL leaps try warm continuation across the cliff before cold init
+                    init_modes = (False, True) if ((not use_nn) and warm_ckpt is not None) else (True,)
+                    for initbl in init_modes:
+                        if (not initbl) and warm_ckpt is not None:
+                            self._restore_viscous_state(warm_ckpt)
+                        self.oper.givencl = False
+                        self.oper.alpha = test_a
+                        self.oper.initbl = initbl
+                        self.oper.redowake = True
+                        self.oper.use_neural = use_nn
+                        self.param.niglob = leap_niglob
+                        self.param.relax = 0.7 if use_nn else orig_relax
+                        try:
+                            solve_viscous(self)
+                        except Exception:
+                            self.glob.conv = False
+                        self.oper.use_neural = False
+                        if self.glob.conv:
+                            return float(test_a)
         finally:
             self.param.verb = saved_verb
             self.oper.use_neural = False

@@ -94,7 +94,7 @@ def solve_viscous(M: SwiftFoil):
         if M.glob.conv:
             M._last_conv_alpha = float(M.oper.alpha)
             M._last_conv_cond = (float(M.oper.Re), float(M.oper.Ma), float(M.param.ncrit))
-            M.post.solver_source = "IBL+NN" if (getattr(M.oper, "use_neural", False) or getattr(M, "_nn_init_applied", False)) else "IBL"
+            M.post.solver_source = "IBL+NN" if getattr(M, "_nn_init_applied", False) else "IBL"
             M._nn_init_applied = False
             calc_force(M)
             get_distributions(M)
@@ -153,22 +153,22 @@ def init_thermo(M: SwiftFoil):
 def set_wake_gap(M: SwiftFoil):
     from .geometry import TE_info
     _, hTE, dtdx, _, _ = TE_info(M.foil.x)
+    hTE = max(float(hTE), 0.0)
 
-    # Issue 4 fix: Restore the TE half-wedge angle (dtdx) correction.
-    # The previous version intentionally zeroed dtdx to prevent wake "ballooning"
-    # on high-camber airfoils. However, the exponential decay already handles that;
-    # zeroing dtdx under-estimates the near-wake gap by ~10-30% on blunt TEs,
-    # producing 1-3% drag over-prediction.
-    flen = 2.5
-    Lw = flen * max(hTE, 1e-12)
-    wgap = np.zeros(M.wake.N)
-
-    for i in range(M.wake.N):
-        dx = M.isol.xi[M.foil.N + i] - M.isol.xi[M.foil.N]
-        xib = dx / Lw
-        decay = np.exp(-3.0 * xib)
-        # Physical wake gap: TE thickness + wedge opening, both decaying
-        wgap[i] = (hTE + dtdx * dx) * decay
+    wgap = np.zeros(M.wake.N, dtype=np.float64)
+    if hTE > 1e-12 and M.wake.N > 0:
+        # XFOIL XICALC smooth C^1 positive cubic wake gap: strictly >= 0.0
+        # Prevents negative wake displacement gaps on blunt cambered trailing edges.
+        flen = 2.5
+        crosp = max(-0.999999, min(0.999999, float(dtdx)))
+        dwdxte = crosp / np.sqrt(max(1.0 - crosp * crosp, 1e-6))
+        dwdxte = max(-3.0 / flen, min(3.0 / flen, dwdxte))
+        aa = 3.0 + flen * dwdxte
+        bb = -2.0 - flen * dwdxte
+        dx = M.isol.xi[M.foil.N:] - M.isol.xi[M.foil.N]
+        zn = 1.0 - dx / (flen * hTE)
+        mask = zn >= 0.0
+        wgap[mask] = hTE * (aa + bb * zn[mask]) * (zn[mask] ** 2)
 
     M.vsol.wgap = wgap
 
@@ -224,11 +224,13 @@ def stagpoint_move(M: SwiftFoil, iNewton: int = 100):
         nu = M.param.mu0 / M.param.rho0
         
         if M.isol.xi[I[0]] > 1e-8:
-            th, ds = thwaites_init(ues[0] / M.isol.xi[I[0]], nu)
+            K0 = max(ues[0] / M.isol.xi[I[0]], 1e-4)
+            th, ds = thwaites_init(K0, nu)
             M.glob.U[0, I[0]], M.glob.U[1, I[0]] = th, ds
             
         if M.isol.xi[I[1]] > 1e-8:
-            th, ds = thwaites_init(ues[1] / M.isol.xi[I[1]], nu)
+            K1 = max(ues[1] / M.isol.xi[I[1]], 1e-4)
+            th, ds = thwaites_init(K1, nu)
             M.glob.U[0, I[1]], M.glob.U[1, I[1]] = th, ds
             
         rebuild_ue_m(M)
@@ -246,6 +248,11 @@ def solve_coupled(M: SwiftFoil):
 
     # Per-solve timeout: use param.timeout if set, otherwise default to 8s
     _timeout = M.param.timeout if M.param.timeout is not None else 8.0
+
+    # Reset per-solve transition oscillation tracking (prevents 1-station flip-flops at extreme Re)
+    M._tran_locked = [False, False]
+    M._tran_reversals = [0, 0]
+    M._tran_last_dir = [0, 0]
 
     # Limit-cycle / stagnation detection
     _prev_Rnorms: list = []
@@ -265,6 +272,7 @@ def solve_coupled(M: SwiftFoil):
     prev_Rnorm = np.inf
 
     from .postprocess import calc_force
+    from .inviscid import get_ueinv
 
     for iNewton in range(nNewton):
         if (time.time() - start_time) > _timeout:
@@ -284,12 +292,22 @@ def solve_coupled(M: SwiftFoil):
             # ── Primary convergence test ─────────────────────────────────────
             rms_res = Rnorm / np.sqrt(3.0 * max(M.glob.Nsys, 1))
             cl_ok = (not M.oper.givencl) or (abs(M.post.cl - M.oper.cltgt) < 5e-4)
-            if cl_ok and (Rnorm < M.param.rtol or rms_res < 1.8e-4):
+
+            # Verify coupled inviscid-viscous ue consistency alongside BL residuals
+            # so low-Re / initial-ueinv states with small R_bl cannot declare false convergence.
+            ue_ok = False
+            if cl_ok and (Rnorm < M.param.rtol * 50 or rms_res < 3.5e-4 or iNewton == 20):
+                ueinv = get_ueinv(M)
+                r_ue_vec = M.glob.U[3, :] - (ueinv + M.vsol.ue_m @ (M.glob.U[1, :] * M.glob.U[3, :]))
+                r_ue_rms = norm2(r_ue_vec) / np.sqrt(max(M.glob.Nsys, 1))
+                ue_ok = r_ue_rms < 5e-4 * max(M.oper.Vinf, 1e-4)
+
+            if cl_ok and ue_ok and (Rnorm < M.param.rtol or rms_res < 1.8e-4):
                 M.glob.conv = True
                 break
 
             # ── Adaptive budget: after 20 iters on an easy case, bail early ──
-            if cl_ok and iNewton == 20 and Rnorm < M.param.rtol * 50:
+            if cl_ok and ue_ok and iNewton == 20 and Rnorm < M.param.rtol * 50:
                 # Already very close — give it 20 more and declare converged
                 nNewton = min(nNewton, iNewton + 20)
 
@@ -300,7 +318,7 @@ def solve_coupled(M: SwiftFoil):
             if len(_prev_Rnorms) == _STAG_WINDOW and cl_ok:
                 spread = max(_prev_Rnorms) - min(_prev_Rnorms)
                 # Accept machine stagnation or physical limit-cycle near convergence
-                if (spread < _STAG_TOL and Rnorm < M.param.rtol * 5) or (spread < 0.008 and rms_res < 3.5e-4 and iNewton >= 25):
+                if ue_ok and ((spread < _STAG_TOL and Rnorm < M.param.rtol * 5) or (spread < 0.008 and rms_res < 3.5e-4 and iNewton >= 25)):
                     M.glob.conv = True
                     vprint(M.param.verb, 1,
                            f"[+] Stagnation accepted: Rnorm={Rnorm:.2e} (spread={spread:.2e})")
@@ -620,11 +638,6 @@ def update_state(M: SwiftFoil):
         if fmin < -0.5:
             omega = min(omega, -0.5 / fmin)
 
-    if len(I_lam) > 0:
-        dumax = np.max(np.abs(M.glob.dU[2, I_lam]))
-        if dumax > 0.9:
-            omega = min(omega, 0.9 / dumax)
-
     if len(It) > 0:
         # Issue 1 fix: Replace absolute Ctau limiter (0.05) with a FRACTIONAL
         # limiter (max 40% relative change). The old absolute limit was the
@@ -657,7 +670,19 @@ def update_state(M: SwiftFoil):
 
     omega = min(omega, M.param.relax)
 
-    M.glob.U += omega * M.glob.dU
+    if len(I_lam) > 0:
+        # Do not let large laminar amplification changes choke (th, ds, ue, ctau) updates
+        # at extreme Re; bound laminar n increment independently.
+        dn_max = np.max(np.abs(M.glob.dU[2, I_lam]))
+        om_n = min(omega, 2.5 / dn_max) if dn_max > 2.5 else omega
+        M.glob.U[0, :] += omega * M.glob.dU[0, :]
+        M.glob.U[1, :] += omega * M.glob.dU[1, :]
+        M.glob.U[3, :] += omega * M.glob.dU[3, :]
+        if len(It) > 0:
+            M.glob.U[2, It] += omega * M.glob.dU[2, It]
+        M.glob.U[2, I_lam] += om_n * M.glob.dU[2, I_lam]
+    else:
+        M.glob.U += omega * M.glob.dU
     M.oper.alpha += omega * M.glob.dalpha
 
     if M.param.Minf > 0.0:
@@ -687,8 +712,8 @@ def update_state(M: SwiftFoil):
             M.glob.U[1, Is[lo]] += 2.0 * (Hkmin - Hk[lo]) * U_s[0, lo]
             
         # Physical floor guards
-        M.glob.U[0, Is] = np.maximum(M.glob.U[0, Is], 1e-8)
-        M.glob.U[1, Is] = np.maximum(M.glob.U[1, Is], 1e-8)
+        M.glob.U[0, Is] = np.maximum(M.glob.U[0, Is], 1e-10)
+        M.glob.U[1, Is] = np.maximum(M.glob.U[1, Is], 1e-10)
         # Physical turbulent shear stress guard: sqrt(Ctau) in [1e-4, 0.35]
         turb_mask = M.vsol.turb[Is]
         if np.any(turb_mask):
@@ -926,12 +951,13 @@ def build_glob_sys(M: SwiftFoil):
         i0 = 1 if si < 2 and xi[0] < 1e-8 * xi[-1] else 0
 
         if si < 2:
-            Ip0, Ip1 = i0, i0 + 1
-            Ust, Ust_U, Ust_x, xst = _stagnation_state_njit(U[:, [Ip0, Ip1]], xi[[Ip0, Ip1]])
+            # Evaluate stagnation similarity equation directly at Is[i0] (XFOIL BLSYS parity)
+            # instead of extrapolating back to virtual xst=1e-6, which destabilizes low-Re BLs.
+            xst = max(float(xi[i0]), 1e-12)
             xst_pair[0] = xst
             xst_pair[1] = xst
-            Ust_pair[:, 0] = Ust
-            Ust_pair[:, 1] = Ust
+            Ust_pair[:, 0] = U[:, i0]
+            Ust_pair[:, 1] = U[:, i0]
             Aux_st_pair[0] = Aux[i0]
             Aux_st_pair[1] = Aux[i0]
             R1, R1_Ut, R1_x = _residual_station_njit(
@@ -943,15 +969,15 @@ def build_glob_sys(M: SwiftFoil):
                 False,
                 True,
             )
-            R1_Ust = np.ascontiguousarray(R1_Ut[:, 0:4] + R1_Ut[:, 4:8])
-
-            R1_U = np.dot(R1_Ust, np.ascontiguousarray(Ust_U))
-            R1_x_comp = np.dot(R1_Ust, np.ascontiguousarray(Ust_x))
+            R1_U = np.zeros((3, 8), dtype=np.float64)
+            R1_U[:, 0:4] = R1_Ut[:, 0:4] + R1_Ut[:, 4:8]
+            R1_x_comp = np.zeros((3, 2), dtype=np.float64)
+            R1_x_comp[:, 0] = R1_x[:, 0] + R1_x[:, 1]
             j0, j1 = int(Is[i0]), int(Is[i0 + 1])
 
             if i0 == 1:
                 Ig_start = 3 * int(Is[0])
-                M.glob.R[Ig_start : Ig_start + 3] = U[0:3, 0] - Ust[0:3]
+                M.glob.R[Ig_start : Ig_start + 3] = U[0:3, 0] - U[0:3, 1]
 
                 ru_idx = ru_idx_arr[0]
                 cb0 = 4 * int(Is[0])
@@ -960,8 +986,12 @@ def build_glob_sys(M: SwiftFoil):
                     RU_col[ru_idx + r] = cb0 + r
                     RU_data[ru_idx + r] = 1.0
                 ru_idx += 3
+                ident_U = np.zeros((3, 8), dtype=np.float64)
+                for r in range(3):
+                    ident_U[r, r] = -1.0
+                ident_x = np.zeros((3, 2), dtype=np.float64)
                 _write_2node_jac_block(
-                    Ig_start, j0, j1, -Ust_U[0:3, :], -Ust_x[0:3, :],
+                    Ig_start, j0, j1, ident_U, ident_x,
                     RU_row, RU_col, RU_data, ru_idx,
                     Rx_row, Rx_col, Rx_data, rx_idx_arr[0],
                 )
@@ -2145,6 +2175,17 @@ def _stagnation_newton_njit(param_tuple, K: float, xst: float, th: float, ds: fl
 
 
 @njit(cache=True)
+def _dslim_njit(Ui: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: float, gam: float, hklim: float):
+    """Enforce XFOIL kinematic shape-parameter floor (DSLIM) to prevent Hk=1.0 wake collapse."""
+    M2, _ = _get_Mach2_njit(Ui, Minf, KTl, Vinf, H0, gam)
+    Hk, _ = _get_Hk_njit(Ui, Minf, KTl, Vinf, H0, gam)
+    if Hk < hklim:
+        ds_floor = max(Ui[0], 1e-12) * (hklim * (1.0 + 0.113 * M2) + 0.29 * M2)
+        if Ui[1] < ds_floor:
+            Ui[1] = ds_floor
+
+
+@njit(cache=True)
 def _march_bl_side_njit(
     param_tuple,
     xi: np.ndarray,
@@ -2167,6 +2208,7 @@ def _march_bl_side_njit(
     N = len(xi)
     Hmaxl = 3.8
     Hmaxt = 2.5
+    hklim = 1.00005 if wake_flag else 1.02
 
     turb_flag = turb_init
     tran = False
@@ -2196,10 +2238,11 @@ def _march_bl_side_njit(
             )
             U[2, i] = ct
 
-        turb_out[i] = tran or turb_flag
+        is_turb_step = tran or turb_flag
+        turb_out[i] = is_turb_step
         direct = True
         nNewton = 30
-        iNswitch = 12
+        iNswitch = 15
         conv_st = False
         xt_val = 0.5 * (xi[i - 1] + xi[i])
 
@@ -2269,28 +2312,41 @@ def _march_bl_side_njit(
                 conv_st = False
                 break
 
+            # Normalize updates by current station magnitudes (XFOIL MRCHUE parity)
+            # so multiplicative growth across high-Re transition settles rapidly.
             dm = max(
-                abs(dU[0] / max(abs(U[0, i - 1]), 1e-12)),
-                abs(dU[1] / max(abs(U[1, i - 1]), 1e-12)),
+                abs(dU[0] / max(abs(U[0, i]), 1e-12)),
+                abs(dU[1] / max(abs(U[1, i]), 1e-12)),
             )
             if not direct:
-                dm = max(dm, abs(dU[3] / max(abs(U[3, i - 1]), 1e-12)))
-            if turb_flag:
-                dm = max(dm, abs(dU[2] / max(abs(U[2, i - 1]), 1e-12)))
-            elif direct:
-                dm = max(dm, abs(dU[2] / 10.0))
+                dm = max(dm, abs(dU[3] / max(abs(U[3, i]), 1e-12)))
+            if is_turb_step:
+                dm = max(dm, abs(dU[2] / max(abs(U[2, i]), 1e-12)))
 
             omega = 0.3 / dm if dm > 0.3 else 1.0
             for k in range(4):
-                Ui[k] = U[k, i] + dU[k] * omega
+                if k == 2 and (not is_turb_step) and direct:
+                    # Pure laminar n does not couple back into th/ds; let it settle independently
+                    dn_step = dU[2]
+                    if dn_step > 50.0:
+                        dn_step = 50.0
+                    elif dn_step < -50.0:
+                        dn_step = -50.0
+                    Ui[2] = U[2, i] + dn_step
+                else:
+                    Ui[k] = U[k, i] + dU[k] * omega
 
-            if turb_flag:
+            Ui[0] = max(Ui[0], 1e-10)
+            Ui[1] = max(Ui[1], 1e-10)
+            _dslim_njit(Ui, Minf, KTl, Vinf, H0, gam, hklim)
+
+            if is_turb_step:
                 if Ui[2] > 0.3:
                     Ui[2] = 0.3
                 elif Ui[2] < 1e-7:
                     Ui[2] = 1e-7
 
-            Hmax = Hmaxt if turb_flag else Hmaxl
+            Hmax = Hmaxt if is_turb_step else Hmaxl
             Hk_ui, _ = _get_Hk_njit(Ui, Minf, KTl, Vinf, H0, gam)
             if direct and (Hk_ui > Hmax or iNewton > iNswitch):
                 direct = False
@@ -2303,6 +2359,12 @@ def _march_bl_side_njit(
                             1.0 + 0.09 * Hkr * (H2 - 1.0) ** 2
                         )
                     Hktgt = max(H2, 1.01)
+                elif tran:
+                    dx_tr = max(xi[i] - xi[i - 1], 1e-14)
+                    wf = max(0.0, min(1.0, (xi[i] - xt_val) / dx_tr))
+                    Hk_t = Hk_prev - 0.15 * Hkr * wf
+                    Hk_l = Hk_prev + 0.03 * Hkr * (1.0 - wf)
+                    Hktgt = wf * Hk_t + (1.0 - wf) * Hk_l
                 elif turb_flag:
                     Hktgt = Hk_prev - 0.15 * Hkr
                 else:
@@ -2315,6 +2377,8 @@ def _march_bl_side_njit(
                     for k in range(4):
                         U[k, i] = U[k, i - 1]
                     U[3, i] = ue[i]
+                    if tran:
+                        U[2, i] = ct
                 else:
                     for k in range(4):
                         U[k, i] = Ui[k]
@@ -2345,11 +2409,20 @@ def _march_bl_side_njit(
                     xi_ratio = xi[i] / max(xi[i - 1], 1e-14)
                     ratio = xi_ratio ** 0.45
                     H_prev = U[1, i - 1] / max(U[0, i - 1], 1e-14)
-                    U[0, i] = U[0, i - 1] * ratio
-                    U[1, i] = U[0, i] * H_prev
+                    U[0, i] = max(U[0, i - 1] * ratio, 1e-10)
+                    U[1, i] = max(U[0, i] * H_prev, 1e-10)
                 else:
                     rlen = (xi[i] - xi[i - 1]) / max(10.0 * U[1, i - 1], 1e-12)
-                    U[1, i] = (U[1, i - 1] + U[0, i - 1] * rlen) / (1.0 + rlen)
+                    U[1, i] = max((U[1, i - 1] + U[0, i - 1] * rlen) / (1.0 + rlen), 1e-10)
+                for k in range(4):
+                    Ui[k] = U[k, i]
+                _dslim_njit(Ui, Minf, KTl, Vinf, H0, gam, hklim)
+                U[1, i] = Ui[1]
+                if tran:
+                    ct_fb, _ = _get_cttr_njit(
+                        U[:, i], Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, GA, GB, GC, CtauC, CtauE
+                    )
+                    U[2, i] = max(1e-7, min(0.3, ct_fb))
 
         if not turb_flag and not tran:
             if U[2, i] > ncrit or (xi_trip < 1e29 and xi[i] >= xi_trip):
@@ -2395,17 +2468,17 @@ def _run_thwaites_init(M: SwiftFoil) -> bool:
             if side < 2:
                 if xi[0] < 1e-8 * xi[-1]:
                     K, hitstag = ue[1] / xi[1], True
+                    i0 = 1
                 else:
                     K, hitstag = ue[0] / xi[0], False
 
                 th, ds = thwaites_init(K, nu)
-                xst = 1.0e-6
+                xst = max(float(xi[i0]), 1e-6)
                 Ust = _stagnation_newton_njit(param_tuple, K, xst, th, ds)
 
                 if hitstag:
                     U[:, 0] = Ust
                     U[3, 0] = ue[0]
-                    i0 = 1
                 U[:, i0] = Ust
                 U[3, i0] = ue[i0]
             else:
@@ -2543,7 +2616,13 @@ def store_transition(M: SwiftFoil, si: int, i: int):
     M.vsol.Xt[si, 1] = x_trans
 
 def update_transition(M: SwiftFoil):
+    locked = getattr(M, "_tran_locked", [False, False])
+    reversals = getattr(M, "_tran_reversals", [0, 0])
+    last_dir = getattr(M, "_tran_last_dir", [0, 0])
+
     for si in range(2):
+        if locked[si]:
+            continue
         Is = M.vsol.Is[si]
         N = len(Is)
 
@@ -2563,9 +2642,16 @@ def update_transition(M: SwiftFoil):
             if (not forced_upstream) and n_at_old_front < M.param.ncrit + 0.05 and ilam0 - ilam <= 1:
                 M.glob.U[2, Is] = sa[:]
                 continue
+
+            if last_dir[si] == 1 and ilam0 - ilam <= 2:
+                reversals[si] += 1
+                if reversals[si] >= 2:
+                    # Lock on the upstream transition side (never freeze on a stalled downstream step)
+                    locked[si] = True
+            last_dir[si] = -1
+
             sa0, _ = get_cttr(M.glob.U[:, Is[ilam + 1]], M.param, turb=True)
             sa1 = M.glob.U[2, Is[ilam0 + 1]] if (0 <= ilam0 < N - 1) else sa0
-            xi = M.isol.xi[Is]
             dx = xi[min(max(0, ilam0 + 1), N - 1)] - xi[ilam + 1]
 
             for i in range(ilam + 1, max(ilam + 1, ilam0 + 1)):
@@ -2586,14 +2672,23 @@ def update_transition(M: SwiftFoil):
                 M.glob.U[2, Is] = sa[:]
                 continue
 
+            if last_dir[si] == -1 and ilam - ilam0 <= 2:
+                reversals[si] += 1
+                if reversals[si] >= 2:
+                    locked[si] = True
+                    M.glob.U[2, Is] = sa[:]
+                    continue
+            last_dir[si] = 1
+
             # Prevent catastrophic downstream jump across already-turbulent low-H stations
             if ilam - ilam0 > 3 and ilam0 < N - 1:
                 ilam = min(N - 1, ilam0 + 2)
                 for i in range(ilam0 + 1, ilam + 1):
                     M.glob.U[2, Is[i]] = min(M.param.ncrit - 0.1, M.glob.U[2, Is[i]])
 
-            # Stations up to ilam are laminar; stations downstream remain turbulent
+            # Restore sqrt(Ctau) on stations that remain turbulent; never leave laminar n there
             if ilam + 1 < N:
+                M.glob.U[2, Is[ilam + 1:]] = sa[ilam + 1:]
                 M.vsol.turb[Is[ilam + 1:]] = True
             M.vsol.turb[Is[:ilam + 1]] = False
 
@@ -2622,12 +2717,23 @@ def _march_amplification_njit(
     while i < N:
         U1 = U[:, i - 1]
         U2 = U[:, i].copy()
-        if turb[i]:
+        dx = xi[i] - xi[i - 1]
+
+        if turb[i] and dx > 1e-14:
+            # Estimate hypothetical laminar state preserving upstream shape factor H1
+            # so already-turbulent low-H stations do not quench TS growth calculation.
+            xi_ratio = xi[i] / max(xi[i - 1], 1e-12)
+            scale = xi_ratio ** 0.45
+            U2[0] = max(U1[0] * scale, 1e-12)
+            U2[1] = max(U1[1] * scale, 1e-12)
+            U[0, i] = U2[0]
+            U[1, i] = U2[1]
+            damp1_init, _ = _get_damp_njit(U1, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit)
+            U2[2] = U1[2] + damp1_init * dx
+        elif turb[i]:
             U2[2] = U1[2] * 1.01
 
-        dx = xi[i] - xi[i - 1]
-        nNewton = 20
-
+        nNewton = 30
         for iNewton in range(nNewton):
             damp1, damp1_U1 = _get_damp_njit(U1, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit)
             damp2, damp2_U2 = _get_damp_njit(U2, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat, ncrit)
@@ -2636,14 +2742,14 @@ def _march_amplification_njit(
             damp_U6 = 0.5 * damp2_U2[2]   # only the U2[2] component needed
 
             Ramp = U2[2] - U1[2] - damp * dx
-            if abs(Ramp) < 1e-12:
+            if abs(Ramp) < 1e-11:
                 break
 
             Ramp_dU2 = 1.0 - damp_U6 * dx
             if abs(Ramp_dU2) < 1e-15:
                 break
             dU = -Ramp / Ramp_dU2
-            dmax = 0.5 * (1.01 - iNewton / nNewton)
+            dmax = 25.0 * (1.01 - iNewton / nNewton)
             if abs(dU) > dmax:
                 dU = dU * dmax / abs(dU)
             U2[2] += dU
@@ -2675,6 +2781,7 @@ def march_amplification(M: SwiftFoil, si: int) -> int:
         i0, xi_trip,
     )
 
-    # Write marched amplification factors back to global state
-    M.glob.U[2, Is] = U_local[2, :]
+    # Write marched amplification factors only up to ilam (never clobber turbulent Ctau)
+    end_lam = min(max(0, ilam) + 1, len(Is))
+    M.glob.U[2, Is[:end_lam]] = U_local[2, :end_lam]
     return ilam

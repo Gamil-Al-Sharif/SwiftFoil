@@ -14,3 +14,8 @@ htmlcov/
 # Scratch logs & archives
 *.log
 *.rar
+
+# Packaging metadata
+*.egg-info/
+build/
+dist/

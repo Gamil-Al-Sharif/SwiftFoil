@@ -132,6 +132,18 @@ def _get_predictor():
 # ----------------------------------------------------------------------------
 # PUBLIC INFERENCE INTERFACE
 # ----------------------------------------------------------------------------
+def is_neural_domain(Re: float, Mach: float) -> bool:
+    """Return True iff (Re, Mach) lies within the AeroMoE_Net training domain."""
+    re_val = float(Re)
+    mach_val = float(Mach)
+    return (
+        np.isfinite(re_val)
+        and np.isfinite(mach_val)
+        and (8e3 <= re_val <= 3.5e7)
+        and (0.0 <= mach_val <= 0.80)
+    )
+
+
 def run_neural_inference(
     alpha,
     Re: float,
@@ -154,12 +166,14 @@ def run_neural_inference(
     dict with keys:
         CL, CD, CM, Cdf, Cdp, xtr_upper, xtr_lower,
         th_up, H_up, ue_up, th_lo, H_lo, ue_lo, xn
-    or None if out of domain and not force_fallback.
+    or None if (Re, Mach) is outside AeroMoE training domain [8e3, 3.5e7] x [0, 0.80]
+    or if |alpha| > 25 without force_fallback.
     """
     alphas_arr = np.atleast_1d(np.asarray(alpha, dtype=np.float64))
-    if not force_fallback:
-        if np.any(np.abs(alphas_arr) > 25.0) or Re < 8e3 or Re > 3.5e7 or Mach > 0.80:
-            return None
+    if (not is_neural_domain(Re, Mach)) or np.any(~np.isfinite(alphas_arr)):
+        return None
+    if (not force_fallback) and np.any(np.abs(alphas_arr) > 25.0):
+        return None
 
     xtr_up = float(xtr_upper) if 0.0 <= float(xtr_upper) <= 1.0 else 1.0
     xtr_lo = float(xtr_lower) if 0.0 <= float(xtr_lower) <= 1.0 else 1.0

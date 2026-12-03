@@ -590,7 +590,10 @@ def _preseed_neural_polar(
     if mode not in ("alpha", "cl"):
         return None
     from .core import compute_effective_ncrit
-    from .neural_init import run_neural_inference
+    from .neural_init import is_neural_domain, run_neural_inference
+
+    if not is_neural_domain(float(re_val), float(mach_val)):
+        return None
 
     eff_ncrit = compute_effective_ncrit(
         args.ncrit,
@@ -614,6 +617,8 @@ def _preseed_neural_polar(
                 force_fallback=True,
                 _geo_cache=foil._neural_geo_cache,
             )
+            if ref_res is None:
+                return None
             ref_cls = np.asarray(ref_res["CL"], dtype=float)
             ref_cds = np.asarray(ref_res["CD"], dtype=float)
             mapped = []
@@ -648,6 +653,8 @@ def _preseed_neural_polar(
             force_fallback=True,
             _geo_cache=foil._neural_geo_cache,
         )
+        if nres is None:
+            return None
         nres["target_alphas"] = target_alphas
         return nres
     except Exception:
@@ -656,6 +663,10 @@ def _preseed_neural_polar(
 
 def _retry_with_neural_init(foil: SwiftFoil, mode: str, nres: Optional[dict], idx: int) -> None:
     """Retry a failed direct solve using neural BL initialization inside solve_viscous."""
+    from .neural_init import is_neural_domain
+
+    if not is_neural_domain(foil.oper.Re, foil.oper.Ma):
+        return
     try:
         if mode == "cl" and nres is not None and "target_alphas" in nres:
             foil.oper.alpha = float(nres["target_alphas"][idx])
