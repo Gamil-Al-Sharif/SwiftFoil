@@ -6,7 +6,7 @@ EDITION: SwiftFoil Master Neural Initializer v3.0 (AeroMoE_Net Integration)
 
 DESCRIPTION:
     Integrates the trained AeroMoE_Net Pure-NumPy inference engine
-    (``../AeroMoE_Net/swiftfoil_super_engine_np.py``) and updated model weights
+    (``../AeroMoE_Net/AeroMoE_Net_super_engine_np.py``) and updated model weights
     in ``../AeroMoE_Net/Models/`` directly into the SwiftFoil coupled IBL solver.
 
     Zero PyTorch dependency — pure NumPy/SciPy forward pass with:
@@ -27,9 +27,10 @@ INTEGRATION MODES:
 """
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
@@ -38,39 +39,69 @@ from scipy.interpolate import PchipInterpolator
 # LOCATE AeroMoE_Net & Models/
 # ----------------------------------------------------------------------------
 _PKG_DIR = Path(__file__).resolve().parent
+_ENV_NEURAL_DIR = os.environ.get("AEROMOE_NET_DIR", "").strip()
 _CANDIDATE_NEURAL_DIRS = [
+    *([Path(_ENV_NEURAL_DIR)] if _ENV_NEURAL_DIR else []),
     _PKG_DIR.parent / "AeroMoE_Net",
     Path("../AeroMoE_Net"),
     Path("AeroMoE_Net"),
 ]
 
-Neural_DIR: Path = next(
-    (p.resolve() for p in _CANDIDATE_NEURAL_DIRS if (p / "swiftfoil_super_engine_np.py").exists()),
-    (_PKG_DIR.parent / "AeroMoE_Net").resolve(),
-)
-MODELS_DIR: Path = Neural_DIR / "Models"
-if not MODELS_DIR.exists():
-    MODELS_DIR = Neural_DIR
 
-# Import AeroMoE_Net/swiftfoil_super_engine_np.py cleanly without polluting globals
-_SUPER_ENGINE_PATH = Neural_DIR / "swiftfoil_super_engine_np.py"
-if not _SUPER_ENGINE_PATH.exists():
-    raise FileNotFoundError(
-        f"Cannot find AeroMoE_Net inference engine at '{_SUPER_ENGINE_PATH}'."
+def _load_aeromoe_engine(
+    candidate_dirs: Sequence[Path],
+) -> Tuple[Path, Path, bool, Optional[object], Optional[object], Optional[object]]:
+    """Locate and dynamically load AeroMoE_Net_super_engine_np without failing import."""
+    found_dir = next(
+        (p.resolve() for p in candidate_dirs if (p / "AeroMoE_Net_super_engine_np.py").exists()),
+        None,
     )
+    if found_dir is None:
+        fallback_dir = (_PKG_DIR.parent / "AeroMoE_Net").resolve()
+        return fallback_dir, fallback_dir, False, None, None, None
 
-_spec = importlib.util.spec_from_file_location("_aeromoe_super_engine_np", str(_SUPER_ENGINE_PATH))
-_aeromoe_mod = importlib.util.module_from_spec(_spec)
-sys.modules.setdefault("_aeromoe_super_engine_np", _aeromoe_mod)
-_spec.loader.exec_module(_aeromoe_mod)
+    neural_dir = found_dir
+    models_dir = neural_dir / "Models"
+    if not models_dir.exists():
+        models_dir = neural_dir
 
-CST_Engine = _aeromoe_mod.CST_Engine
-SwiftFoilSuperPredictorNP = _aeromoe_mod.SwiftFoilSuperPredictorNP
+    super_engine_path = neural_dir / "AeroMoE_Net_super_engine_np.py"
+    if not super_engine_path.exists():
+        return neural_dir, models_dir, False, None, None, None
+
+    try:
+        spec = importlib.util.spec_from_file_location("_aeromoe_super_engine_np", str(super_engine_path))
+        if spec is None or spec.loader is None:
+            return neural_dir, models_dir, False, None, None, None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("_aeromoe_super_engine_np", mod)
+        spec.loader.exec_module(mod)
+        return (
+            neural_dir,
+            models_dir,
+            True,
+            mod,
+            mod.CST_Engine,
+            mod.AeroMoE_NetSuperPredictorNP,
+        )
+    except Exception:
+        return neural_dir, models_dir, False, None, None, None
+
+
+(
+    Neural_DIR,
+    MODELS_DIR,
+    _AEROMOE_AVAILABLE,
+    _aeromoe_mod,
+    CST_Engine,
+    AeroMoE_NetSuperPredictorNP,
+) = _load_aeromoe_engine(_CANDIDATE_NEURAL_DIRS)
 
 __all__ = [
     "Neural_DIR",
     "MODELS_DIR",
     "CST_Engine",
+    "is_neural_domain",
     "run_neural_inference",
     "apply_neural_overlay",
     "set_model_tier",
@@ -117,11 +148,13 @@ def get_model_variant() -> str:
 
 
 def _get_predictor():
-    """Return cached SwiftFoilSuperPredictorNP loaded from AeroMoE_Net/Models."""
+    """Return cached AeroMoE_NetSuperPredictorNP loaded from AeroMoE_Net/Models."""
+    if not _AEROMOE_AVAILABLE or AeroMoE_NetSuperPredictorNP is None:
+        return None
     key = (_MODEL_TIER, _MODEL_VARIANT)
     if key not in _PREDICTOR_CACHE:
         model_arg = _MODEL_TIER if _MODEL_TIER == "ensemble" else int(_MODEL_TIER)
-        _PREDICTOR_CACHE[key] = SwiftFoilSuperPredictorNP(
+        _PREDICTOR_CACHE[key] = AeroMoE_NetSuperPredictorNP(
             model_type=model_arg,
             variant=_MODEL_VARIANT,
             models_dir=str(MODELS_DIR),
@@ -133,7 +166,9 @@ def _get_predictor():
 # PUBLIC INFERENCE INTERFACE
 # ----------------------------------------------------------------------------
 def is_neural_domain(Re: float, Mach: float) -> bool:
-    """Return True iff (Re, Mach) lies within the AeroMoE_Net training domain."""
+    """Return True iff AeroMoE_Net is available and (Re, Mach) lies within its training domain."""
+    if not _AEROMOE_AVAILABLE:
+        return False
     re_val = float(Re)
     mach_val = float(Mach)
     return (
@@ -154,21 +189,23 @@ def run_neural_inference(
     x_coords: np.ndarray,
     y_coords: np.ndarray,
     force_fallback: bool = False,
-    cst_w_cache: Optional[dict] = None,
     _geo_cache: Optional[dict] = None,
 ):
     """
-    Run fast Pure-NumPy neural inference using AeroMoE_Net (SwiftFoilSuperPredictorNP).
+    Run fast Pure-NumPy neural inference using AeroMoE_Net (AeroMoE_NetSuperPredictorNP).
     Supports both scalar alpha and 1D array/list of alphas (batch processing).
 
     Returns
     -------
     dict with keys:
-        CL, CD, CM, Cdf, Cdp, xtr_upper, xtr_lower,
-        th_up, H_up, ue_up, th_lo, H_lo, ue_lo, xn
-    or None if (Re, Mach) is outside AeroMoE training domain [8e3, 3.5e7] x [0, 0.80]
-    or if |alpha| > 25 without force_fallback.
+        CL, CD, CM, Cdf, Cdp, Ch, xtr_upper, xtr_lower,
+        th_up, H_up, ue_up, cp_up, cf_up,
+        th_lo, H_lo, ue_lo, cp_lo, cf_lo, xn
+    or None if AeroMoE_Net is unavailable, (Re, Mach) is outside AeroMoE training domain
+    [8e3, 3.5e7] x [0, 0.80], or if |alpha| > 25 without force_fallback.
     """
+    if not _AEROMOE_AVAILABLE or _aeromoe_mod is None:
+        return None
     alphas_arr = np.atleast_1d(np.asarray(alpha, dtype=np.float64))
     if (not is_neural_domain(Re, Mach)) or np.any(~np.isfinite(alphas_arr)):
         return None
@@ -202,7 +239,13 @@ def run_neural_inference(
             _geo_cache["_aeromoe_dna"] = entry
         _LAST_DNA_CACHE = entry
 
-    predictor = _get_predictor()
+    try:
+        predictor = _get_predictor()
+    except FileNotFoundError:
+        return None
+    if predictor is None:
+        return None
+
     res = predictor.solve(
         alpha=alphas_arr,
         Re=float(Re),
@@ -223,14 +266,19 @@ def run_neural_inference(
         "CM": np.atleast_1d(res["Cm"]).astype(np.float64),
         "Cdf": np.atleast_1d(res["Cdf"]).astype(np.float64),
         "Cdp": np.atleast_1d(res["Cdp"]).astype(np.float64),
+        "Ch": np.atleast_1d(res["Ch"]).astype(np.float64),
         "xtr_upper": np.atleast_1d(res["Xtr_up"]).astype(np.float64),
         "xtr_lower": np.atleast_1d(res["Xtr_lo"]).astype(np.float64),
         "th_up": np.atleast_2d(res["theta_upper"]).astype(np.float64),
         "H_up": np.atleast_2d(res["H_upper"]).astype(np.float64),
         "ue_up": np.atleast_2d(res["ue_upper"]).astype(np.float64),
+        "cp_up": np.atleast_2d(res["cp_upper"]).astype(np.float64),
+        "cf_up": np.atleast_2d(res["cf_upper"]).astype(np.float64),
         "th_lo": np.atleast_2d(res["theta_lower"]).astype(np.float64),
         "H_lo": np.atleast_2d(res["H_lower"]).astype(np.float64),
         "ue_lo": np.atleast_2d(res["ue_lower"]).astype(np.float64),
+        "cp_lo": np.atleast_2d(res["cp_lower"]).astype(np.float64),
+        "cf_lo": np.atleast_2d(res["cf_lower"]).astype(np.float64),
         "xn": np.asarray(res["x_c"], dtype=np.float64),
     }
 
@@ -299,10 +347,15 @@ def _build_neural_ue_vector(M, interp_sides, Nsys: int, ueinv: np.ndarray, vinf_
     ue_nn = np.zeros(Nsys, dtype=np.float64)
     for side in range(2):
         Is = M.vsol.Is[side]
+        if len(Is) == 0:
+            continue
         xs = M.foil.x[0, Is]
         _, _, f_ue = interp_sides[side]
         uei = np.maximum(np.abs(f_ue(xs)), 1e-3)
-        ue_nn[Is] = uei * vinf_act
+        le_idx = int(np.argmin(xs))
+        # Retain inviscid ue on pre-LE wraparound nodes past stagnation
+        on_surface = np.arange(len(Is)) >= le_idx
+        ue_nn[Is] = np.where(on_surface, uei * vinf_act, np.maximum(np.abs(ueinv[Is]), 1e-3))
     if len(M.vsol.Is) > 2 and len(M.vsol.Is[2]) > 0:
         iw = M.vsol.Is[2]
         ue_nn[iw] = np.maximum(ueinv[iw], 0.5 * vinf_act)
@@ -414,7 +467,6 @@ def apply_neural_overlay(M, thwaites_success: bool = True, res: Optional[dict] =
             M.foil.x[0, :],
             M.foil.x[1, :],
             force_fallback=True,
-            cst_w_cache=getattr(M.oper, "_cst_cache", None),
             _geo_cache=getattr(M, "_neural_geo_cache", None),
         )
 
@@ -481,10 +533,10 @@ def apply_neural_overlay(M, thwaites_success: bool = True, res: Optional[dict] =
                     if K <= 1e-3:
                         K = ue[0] / max(xi[0], 1e-12)
                 th, ds = thwaites_init(max(K, 1e-4), nu)
-                xst = 1.0e-6
+                i0 = 1 if hitstag else 0
+                xst = max(float(xi[i0]), 1e-6)
                 Ust = _stagnation_newton_njit(param_tuple, K, xst, th, ds)
 
-                i0 = 1 if hitstag else 0
                 if hitstag:
                     U[:, 0] = Ust
                     U[3, 0] = ue[0]

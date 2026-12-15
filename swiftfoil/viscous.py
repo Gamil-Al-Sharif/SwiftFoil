@@ -700,8 +700,12 @@ def update_state(M: SwiftFoil):
         U_s = M.glob.U[:, Is]          # shape (4, N_s)
         H = U_s[1] / np.maximum(U_s[0], 1e-14)  # delta*/theta
         if Minf > 0.0:
-            # Karman-Tsien compressibility correction to get Hk
-            M2 = M.param.KTl * (U_s[3] / M.param.Vinf) ** 2  # simplified local M²
+            # Exact Karman-Tsien compressibility correction matching _get_Mach2_njit
+            vinf = max(float(M.param.Vinf), 1e-12)
+            u_rat2 = (U_s[3] / vinf) ** 2
+            uk_s = U_s[3] * (1.0 - M.param.KTl) / np.maximum(1.0 - M.param.KTl * u_rat2, 1e-6)
+            c2_s = np.maximum((M.param.gam - 1.0) * (M.param.H0 - 0.5 * uk_s ** 2), 1e-6)
+            M2 = (uk_s ** 2) / c2_s
             Hk = (H - 0.29 * M2) / (1.0 + 0.113 * M2)
         else:
             Hk = H
@@ -2522,7 +2526,7 @@ def init_boundary_layer(M: SwiftFoil):
     M.vsol.Xt[0, 1] = M.param.xtr_lower
     M.vsol.Xt[1, 1] = M.param.xtr_upper
 
-    if getattr(M.oper, "use_neural", False):
+    if getattr(M.oper, "use_neural", False) and getattr(M.oper, "allow_amn", True):
         try:
             from .neural_init import apply_neural_overlay
             if apply_neural_overlay(M, thwaites_success=True):
@@ -2535,27 +2539,40 @@ def init_boundary_layer(M: SwiftFoil):
     # ====================================================================
     # 2. NEURAL SURROGATE FALLBACK (if Thwaites initialization failed)
     # ====================================================================
-    if not thwaites_success:
+    if not thwaites_success and getattr(M.oper, "allow_amn", True):
         try:
             from .neural_init import apply_neural_overlay
 
             success = apply_neural_overlay(M, thwaites_success)
 
-            if not success and thwaites_success:
+            if (
+                not success
+                and M.glob.U.ndim == 2
+                and M.glob.U.shape == (4, M.glob.Nsys)
+                and len(M.vsol.Is) > 2
+                and len(M.vsol.Is[0]) > 0
+                and len(M.vsol.Is[1]) > 0
+                and len(M.vsol.Is[2]) > 0
+            ):
                 iw_start = M.vsol.Is[2][0]
                 il = M.vsol.Is[0][-1]
                 iu = M.vsol.Is[1][-1]
-                ue_te = 0.5 * (M.glob.U[3, il] + M.glob.U[3, iu])
-                M.glob.U[:, iw_start] = wake_init(M, max(ue_te, 1e-3))
-                M.vsol.turb[iw_start] = True
+                if (
+                    np.all(np.isfinite(M.glob.U[:, [il, iu]]))
+                    and M.glob.U[0, il] > 1e-12
+                    and M.glob.U[0, iu] > 1e-12
+                ):
+                    ue_te = 0.5 * (M.glob.U[3, il] + M.glob.U[3, iu])
+                    M.glob.U[:, iw_start] = wake_init(M, max(ue_te, 1e-3))
+                    M.vsol.turb[iw_start] = True
 
-                alpha_rad = np.radians(M.oper.alpha)
-                u_inf_x = M.param.Vinf * np.cos(alpha_rad)
+                    alpha_rad = np.radians(M.oper.alpha)
+                    u_inf_x = M.param.Vinf * np.cos(alpha_rad)
 
-                for i in range(iw_start + 1, M.glob.Nsys):
-                    M.glob.U[:, i] = M.glob.U[:, i - 1]
-                    M.glob.U[3, i] = M.glob.U[3, i - 1] * 0.8 + u_inf_x * 0.2
-                    M.vsol.turb[i] = True
+                    for i in range(iw_start + 1, M.glob.Nsys):
+                        M.glob.U[:, i] = M.glob.U[:, i - 1]
+                        M.glob.U[3, i] = M.glob.U[3, i - 1] * 0.8 + u_inf_x * 0.2
+                        M.vsol.turb[i] = True
 
         except Exception as e:
             pass

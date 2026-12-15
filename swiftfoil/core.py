@@ -47,6 +47,9 @@ class Oper:
         self.Re: float = 1e5
         self.Ma: float = 0.0
         self.use_neural: bool = False
+        self.allow_amn: bool = True
+        self.allow_amn_fallback: bool = True
+        self.full_amn: bool = False
 
     @property
     def Mach(self) -> float:
@@ -192,6 +195,8 @@ class SwiftFoil:
         self._last_conv_alpha: Optional[float] = None
         self._exhausted_cliff_dirs: dict = {}
         self._exhausted_cliff_leaps: set = set()
+        self._env_geo_cache = None
+        self._env_geo_cache_sig = None
 
         from .geometry import set_coords, naca_points, cst_points
 
@@ -203,6 +208,79 @@ class SwiftFoil:
             naca_points(self, naca)
 
         make_panels(self, npanel, None)
+
+    def _estimate_envelope(self) -> dict:
+        """Closed-form aerodynamic envelope estimator (alpha_0, dCl/dalpha, alpha_stall)."""
+        from .geometry import analyze_geometry
+
+        n_pts = int(getattr(self.foil, "N", 0))
+        sig = (
+            n_pts,
+            float(self.foil.x[0, 0]) if n_pts else 0.0,
+            float(self.foil.x[1, n_pts // 2]) if n_pts else 0.0,
+        )
+        if getattr(self, "_env_geo_cache_sig", None) != sig or self._env_geo_cache is None:
+            self._env_geo_cache = analyze_geometry(self)
+            self._env_geo_cache_sig = sig
+        g = self._env_geo_cache
+
+        t_max = float(g.get("t_max", 0.12))
+        c_max = float(g.get("c_max", 0.0))
+        x_c_max = float(g.get("x_c_max", 0.4))
+        le_radius = float(g.get("le_radius", 0.015))
+
+        re = max(float(getattr(self.oper, "Re", 1e6)), 1e3)
+        ma = float(np.clip(getattr(self.oper, "Ma", 0.0), 0.0, 0.85))
+        lr = float(np.clip(np.log10(re) - 6.0, -1.5, 1.2))
+        beta = float(np.sqrt(max(1.0 - ma * ma, 0.1)))
+
+        alpha_0 = (
+            c_max * (
+                -84.52948
+                - 137.18668 * (x_c_max - 0.4)
+                + 17.03974 * t_max
+                - 15.83423 * lr
+                + 18.42769 * (ma * ma)
+            )
+            - 0.12868
+        )
+        dcl_da = (2.0 * np.pi * (np.pi / 180.0) / beta) * (
+            1.10408
+            - 0.51990 * t_max
+            - 0.06469 * lr
+            - 0.03228 * (lr * lr)
+            + 0.03818 * (ma * ma)
+            + 0.90139 * t_max * lr
+        )
+        dcl_da = float(np.clip(dcl_da, 0.04, 0.25))
+
+        sler = float(np.sqrt(max(le_radius, 1e-5)))
+        stall_pos_off = (
+            9.29330
+            + 9.30214 * t_max
+            + 36.31061 * sler
+            + 83.36570 * c_max
+            + 2.55270 * lr
+            - 24.40697 * (ma * ma)
+            + 0.35914 * (lr * lr)
+            + 91.94541 * (x_c_max - 0.4) * c_max
+        )
+        stall_neg_off = (
+            9.22488
+            + 21.01329 * t_max
+            + 14.57099 * sler
+            - 115.87028 * c_max
+            + 2.42335 * lr
+            - 17.66875 * (ma * ma)
+            - 0.14175 * (lr * lr)
+            - 38.92077 * (x_c_max - 0.4) * c_max
+        )
+        return {
+            "alpha_0": float(alpha_0),
+            "dcl_da": float(dcl_da),
+            "alpha_stall_pos": float(alpha_0 + max(stall_pos_off, 2.5)),
+            "alpha_stall_neg": float(alpha_0 - max(stall_neg_off, 2.5)),
+        }
 
     def setoper(self, alpha=None, cl=None, Re=None, Ma=None, visc=None, Mach=None):
         if Mach is not None:
@@ -220,8 +298,127 @@ class SwiftFoil:
                 self._clear_solution()
             self.oper.viscous = visc
 
+    def _interp_surface_nodal(self, xn: np.ndarray, up_arr: np.ndarray, lo_arr: np.ndarray) -> np.ndarray:
+        """Interpolate upper/lower surface arrays from 64-node cosine grid onto airfoil panels."""
+        x_raw = np.asarray(self.foil.x[0, :], dtype=np.float64)
+        le_idx = int(np.argmin(x_raw))
+        x_le = float(x_raw[le_idx])
+        x_te = float(max(x_raw[0], x_raw[-1]))
+        chord = max(x_te - x_le, 1e-12)
+        x_c = np.clip((x_raw - x_le) / chord, 0.0, 1.0)
+
+        out = np.empty(len(x_raw), dtype=np.float64)
+        out[: le_idx + 1] = np.interp(x_c[: le_idx + 1], xn, lo_arr)
+        if le_idx + 1 < len(x_raw):
+            out[le_idx + 1 :] = np.interp(x_c[le_idx + 1 :], xn, up_arr)
+        return out
+
+    def _populate_neural_distributions(self, res: dict) -> None:
+        """Populate nodal Post distributions and flap hinge moment from neural surrogate output."""
+        N = int(self.foil.N)
+        if N <= 0:
+            return
+        xn = np.asarray(res["xn"], dtype=np.float64)
+        geom_chord = float(self.geom.chord) if getattr(self.geom, "chord", 0.0) > 0.0 else 1.0
+
+        cp = self._interp_surface_nodal(xn, res["cp_up"][0], res["cp_lo"][0])
+        cf = self._interp_surface_nodal(xn, res["cf_up"][0], res["cf_lo"][0])
+        th = (
+            self._interp_surface_nodal(
+                xn, np.maximum(res["th_up"][0], 1e-8), np.maximum(res["th_lo"][0], 1e-8)
+            )
+            * geom_chord
+        )
+        h_vals = self._interp_surface_nodal(
+            xn, np.maximum(res["H_up"][0], 1.02), np.maximum(res["H_lo"][0], 1.02)
+        )
+        ds = th * h_vals
+        vinf = float(self.param.Vinf) if getattr(self.param, "Vinf", 0.0) > 0.0 else 1.0
+        ue_ratio = self._interp_surface_nodal(xn, np.abs(res["ue_up"][0]), np.abs(res["ue_lo"][0]))
+        ue = ue_ratio * vinf
+
+        ma = float(getattr(self.oper, "Ma", 0.0))
+        if ma > 0.0 and self.param.Vinf > 0.0 and self.param.H0 > 0.0:
+            uk_s = ue * (1.0 - self.param.KTl) / np.maximum(1.0 - self.param.KTl * (ue_ratio ** 2), 1e-6)
+            c2_s = np.maximum((self.param.gam - 1.0) * (self.param.H0 - 0.5 * (uk_s ** 2)), 1e-6)
+            m2_loc = (uk_s ** 2) / c2_s
+        elif ma > 0.0:
+            m2_loc = (ma ** 2) * (ue_ratio ** 2)
+        else:
+            m2_loc = 0.0
+        hk = np.maximum((h_vals - 0.29 * m2_loc) / (1.0 + 0.113 * m2_loc), 1.02)
+
+        re_val = max(float(getattr(self.oper, "Re", 1.0)), 1.0)
+        ret = np.maximum(re_val * ue_ratio * (th / geom_chord), 1.0)
+
+        self.post.cp = cp
+        self.post.cf = cf
+        self.post.th = th
+        self.post.ds = ds
+        self.post.ue = ue
+        self.post.Hk = hk
+        self.post.Ret = ret
+        self.post.sa = np.zeros(N, dtype=np.float64)
+        self.post.cdpi = float(res["Cdp"][0]) if "Cdp" in res else self.post.cdp
+
+        if len(getattr(self.isol, "gam", [])) >= N and self.param.Vinf > 0.0:
+            from .inviscid import get_ueinv
+            from .postprocess import _get_cp_njit
+
+            uei_n = get_ueinv(self)[:N]
+            cpi_n, _ = _get_cp_njit(uei_n, self.param.Minf, self.param.KTl, self.param.KTb, self.param.Vinf)
+            self.post.uei = uei_n
+            self.post.cpi = cpi_n
+        else:
+            self.post.uei = ue.copy()
+            self.post.cpi = cp.copy()
+
+        if self.geom.xzhinge is not None and N >= 2:
+            from .postprocess import _calc_panel_forces_njit
+
+            _, _, _, _, _, ch_raw = _calc_panel_forces_njit(
+                N, self.foil.x, self.geom.xref, self.geom.xzhinge, self.oper.alpha, cp, np.zeros(N, dtype=np.float64)
+            )
+            self.post.ch = float(ch_raw / (geom_chord ** 2))
+        else:
+            self.post.ch = float(res["Ch"][0]) if "Ch" in res else 0.0
+
+    def _get_transition_locations(self) -> Tuple[float, float]:
+        """Return (xtr_upper, xtr_lower), gating neural values on is_neural_result."""
+        is_nn = bool(getattr(self.post, "is_neural_result", False))
+        if is_nn and hasattr(self.post, "xtr_upper") and hasattr(self.post, "xtr_lower"):
+            return float(self.post.xtr_upper), float(self.post.xtr_lower)
+        if hasattr(self, "vsol") and hasattr(self.vsol, "Xt") and np.shape(self.vsol.Xt) == (2, 2):
+            return float(self.vsol.Xt[1, 1]), float(self.vsol.Xt[0, 1])
+        return 1.0, 1.0
+
+    def _neural_enabled(self) -> bool:
+        """Return True iff AeroMoE_Net is allowed by Oper and (Re, Ma) lies in domain."""
+        if not getattr(self.oper, "allow_amn", True):
+            return False
+        from .neural_init import is_neural_domain
+
+        return is_neural_domain(self.oper.Re, self.oper.Ma)
+
+    def solve_pure_amn(self) -> bool:
+        """Evaluate the aerodynamic solution purely via AeroMoE_Net without IBL/Newton."""
+        self.glob.conv = False
+        self.post.is_neural_result = False
+        self.oper.use_neural = False
+        if not self._neural_enabled():
+            return False
+        if self.oper.givencl:
+            return bool(self._apply_pure_neural_cl_fallback(self.oper.cltgt))
+        return bool(self._apply_pure_neural_fallback(self.oper.alpha))
+
     def _apply_pure_neural_fallback(self, target_alpha):
         """When Newton mathematically diverges, seamlessly inject Pure Neural Deep Learning predictions."""
+        if not getattr(self.oper, "allow_amn", True):
+            return False
+        if (not getattr(self.oper, "full_amn", False)) and (
+            not getattr(self.oper, "allow_amn_fallback", True)
+        ):
+            return False
         from .neural_init import run_neural_inference
 
         self.oper.alpha = target_alpha
@@ -247,9 +444,16 @@ class SwiftFoil:
         self.post.cdf = float(res["Cdf"][0]) if "Cdf" in res else self.post.cd * 0.15
         self.post.xtr_upper = float(res["xtr_upper"][0])
         self.post.xtr_lower = float(res["xtr_lower"][0])
-        if hasattr(self, "vsol") and hasattr(self.vsol, "Xt") and self.vsol.Xt.shape == (2, 2):
-            self.vsol.Xt[1, 1] = self.post.xtr_upper
-            self.vsol.Xt[0, 1] = self.post.xtr_lower
+        if hasattr(self, "vsol"):
+            if hasattr(self.vsol, "Xt") and np.shape(self.vsol.Xt) == (2, 2):
+                self.vsol.Xt[1, 1] = self.post.xtr_upper
+                self.vsol.Xt[0, 1] = self.post.xtr_lower
+            else:
+                self.vsol.Xt = np.array(
+                    [[0.0, self.post.xtr_lower], [0.0, self.post.xtr_upper]],
+                    dtype=np.float64,
+                )
+        self._populate_neural_distributions(res)
         # FIX 8: Mark this as a neural result so callers can flag it
         self.post.is_neural_result = True
         self.post.solver_source = "AeroMoE"
@@ -259,6 +463,12 @@ class SwiftFoil:
 
     def _apply_pure_neural_cl_fallback(self, target_cl: float) -> bool:
         """Find alpha where AeroMoE_Net matches target_cl and populate pure neural solution."""
+        if not getattr(self.oper, "allow_amn", True):
+            return False
+        if (not getattr(self.oper, "full_amn", False)) and (
+            not getattr(self.oper, "allow_amn_fallback", True)
+        ):
+            return False
         from .neural_init import run_neural_inference
 
         alphas_grid = np.linspace(-20.0, 22.0, 169)
@@ -394,7 +604,11 @@ class SwiftFoil:
             else:
                 solve_inviscid(self)
         else:
-            if smart_step:
+            if getattr(self.oper, "full_amn", False):
+                if not getattr(self.oper, "allow_amn", True):
+                    raise ValueError("full_amn=True cannot be combined with allow_amn=False.")
+                self.solve_pure_amn()
+            elif smart_step:
                 if self.oper.givencl:
                     self._smart_step_cl()
                 else:
@@ -404,43 +618,6 @@ class SwiftFoil:
 
         if self.param.doplot:
             plot_results(self)
-
-    def _get_cst_cache(self):
-        """Pre-computes and caches CST weights for fast Neural Inference during sweeps."""
-        if hasattr(self.oper, "_cst_cache") and self.oper._cst_cache is not None:
-            return self.oper._cst_cache
-
-        from .neural_init import CST_Engine
-        import numpy as np
-
-        # Minimal normalization to get rot_ang
-        x, y = self.foil.x[0, :], self.foil.x[1, :]
-        x_te = (x[0] + x[-1]) / 2.0
-        y_te = (y[0] + y[-1]) / 2.0
-        distances = np.sqrt((x - x_te) ** 2 + (y - y_te) ** 2)
-        le_idx = np.argmax(distances)
-        scale_fac = 1.0 / distances[le_idx]
-        x_norm = (x - x[le_idx]) * scale_fac
-        y_norm = (y - y[le_idx]) * scale_fac
-        x_te_n = (x_norm[0] + x_norm[-1]) / 2.0
-        y_te_n = (y_norm[0] + y_norm[-1]) / 2.0
-        rot_ang_deg = -np.degrees(np.arctan2(y_te_n, x_te_n))
-
-        # Re-normalize for CST fitting (simplified)
-        cos_r, sin_r = (
-            np.cos(np.radians(-rot_ang_deg)),
-            np.sin(np.radians(-rot_ang_deg)),
-        )
-        xn = x_norm * cos_r - y_norm * sin_r
-        yn = x_norm * sin_r + y_norm * cos_r
-
-        engine = CST_Engine(8, 8)
-        self.oper._cst_cache = {
-            "cst_w": engine.fit_airfoil(xn, yn),
-            "rot_ang_deg": rot_ang_deg,
-            "scale_fac": scale_fac,
-        }
-        return self.oper._cst_cache
 
     def export_results(self, filepath: str):
         from .postprocess import export_results
@@ -528,7 +705,7 @@ class SwiftFoil:
                 self.glob.conv = False
 
             # TIER 2: Neural Nudge (40 iterations, keep interpolated state)
-            if not self.glob.conv:
+            if not self.glob.conv and self._neural_enabled():
                 self.oper.use_neural = True
                 self.param.niglob = 40
                 self.param.relax = 0.5
@@ -539,7 +716,7 @@ class SwiftFoil:
                 self.oper.use_neural = False
 
             # TIER 3: Full Neural Reset (Full budget, initbl=True)
-            if not self.glob.conv:
+            if not self.glob.conv and self._neural_enabled():
                 self.oper.use_neural = True
                 self.oper.initbl = True
                 self.param.niglob = orig_niglob
@@ -607,7 +784,8 @@ class SwiftFoil:
             new_turb[Is_new] = interp_turb(s_new_norm) > 0.5
 
         self.glob.U, self.vsol.turb = new_U, new_turb
-        from .viscous import set_wake_gap, rebuild_ue_m
+        from .inviscid import rebuild_ue_m
+        from .viscous import set_wake_gap
 
         set_wake_gap(self)
         rebuild_ue_m(self)
@@ -683,9 +861,25 @@ class SwiftFoil:
             if self.glob.conv:
                 self.param.verb = verb_backup
                 return
+            if float(getattr(self.oper, "Re", 1e6)) < 5e3 and orig_relax > 0.45:
+                self.oper.initbl = True
+                self.param.relax = 0.45
+                self.param.niglob = max(120, orig_niglob)
+                solve_viscous(self)
+                if self.glob.conv:
+                    self.param.verb, self.param.niglob, self.param.relax = (
+                        verb_backup,
+                        orig_niglob,
+                        orig_relax,
+                    )
+                    return
         except Exception:
             pass
-        self.param.verb = verb_backup
+        self.param.verb, self.param.niglob, self.param.relax = (
+            verb_backup,
+            orig_niglob,
+            orig_relax,
+        )
 
         # -------------------------------------------------------------
         # PHASE 2: NEURAL-ASSISTED BOUNDARY LAYER INITIALIZATION SOLVE
@@ -693,9 +887,9 @@ class SwiftFoil:
         # Initializer supplies viscous Ue_bal, stagnation shift, and
         # separated turbulent states to help the Newton solver converge.
         # -------------------------------------------------------------
-        from .neural_init import is_neural_domain, run_neural_inference
+        from .neural_init import run_neural_inference
 
-        in_nn = is_neural_domain(self.oper.Re, self.oper.Ma)
+        in_nn = self._neural_enabled()
         if in_nn:
             self.oper.use_neural = True
             self.param.verb = 0
@@ -733,16 +927,36 @@ class SwiftFoil:
         # PHASE 3: ORCHESTRATED SWEEP STRATEGY
         # For the "Danger Zone" / Stall Cliffs
         # -------------------------------------------------------------
+        try:
+            env = self._estimate_envelope()
+            env_a0 = env["alpha_0"]
+            if float(getattr(self.oper, "Re", 1e6)) < 5e3:
+                stall_frac = 0.0
+                smart_anchor = round(float(np.sign(target_alpha) * 4.0), 3)
+                mid_anchor = round(float(env_a0), 3)
+            else:
+                env_astall = env["alpha_stall_pos"] if target_alpha >= env_a0 else env["alpha_stall_neg"]
+                stall_span = env_astall - env_a0
+                stall_frac = ((target_alpha - env_a0) / stall_span) if abs(stall_span) > 1.0 else 0.0
+                smart_anchor = round(float(env_a0 + 0.65 * stall_span), 3)
+                mid_anchor = round(float(env_a0 + 0.40 * stall_span), 3)
+        except Exception:
+            env_a0 = 0.0
+            stall_frac = 0.0
+            smart_anchor = round(float(np.sign(target_alpha) * 4.0), 3)
+            mid_anchor = round(float(env_a0), 3)
+
         if abs(target_alpha) < 0.1:
-            local_seeds = [1.0, 0.5, 2.0, -0.5, 0.1, -0.1]
-            backup_seeds = []
+            local_seeds = [0.1, -0.1, 0.5, -0.5]
+            backup_seeds = [1.0, 2.0]
         else:
             deltas = [0.25, 0.5, 1.0] if abs(target_alpha) <= 10.5 else [1.0]
             sign_alpha = np.sign(target_alpha) if target_alpha != 0 else 1.0
             local_seeds = []
             for d in deltas:
                 local_seeds.append(target_alpha - sign_alpha * d)
-                local_seeds.append(target_alpha + sign_alpha * d)
+                if stall_frac < 0.90:
+                    local_seeds.append(target_alpha + sign_alpha * d)
             local_seeds = list(dict.fromkeys(round(float(s), 4) for s in local_seeds))
 
             # VECTORIZED Neural Scoring: Rank local seeds in ONE forward pass when in domain
@@ -774,7 +988,19 @@ class SwiftFoil:
                 except Exception:
                     pass
 
-            if abs(target_alpha) > 5.0:
+            if stall_frac >= 0.85:
+                backup_seeds = [
+                    smart_anchor,
+                    mid_anchor,
+                    round(float(env_a0), 3),
+                    target_alpha / 2.0,
+                    0.0,
+                ]
+                if saved_state is None and stall_frac >= 0.95:
+                    # Target is past predicted stall on a cold start: anchor inside attached lift
+                    # regime and march smoothly across the stall cliff rather than failing cold seeds.
+                    local_seeds = [smart_anchor, mid_anchor] + local_seeds[:1]
+            elif abs(target_alpha) > 5.0:
                 same_side_attach = round(float(np.sign(target_alpha) * 4.0), 3)
                 backup_seeds = [target_alpha / 2.0, same_side_attach, 0.0]
             else:
@@ -977,13 +1203,15 @@ class SwiftFoil:
         import time
         from .viscous import solve_viscous
 
+        in_nn = self._neural_enabled()
+
         cur_a, cur_cl = float(anchor_alpha), float(anchor_cl)
         cur_ckpt = self._snapshot_viscous_state()
         cur_nn = getattr(self, "_nn_init_applied", False)
 
         direction = 1.0 if target_cl > cur_cl else -1.0
         step_a = direction * (1.0 if abs(cur_a) >= 5.0 else 2.0)
-        min_step_a = 0.5
+        min_step_a = 0.25
         hit_cliff = False
         t0 = time.time()
 
@@ -1020,7 +1248,9 @@ class SwiftFoil:
                     break
                 cold_leaps += 1
                 leap_targets = [
+                    cur_a + direction * 0.75,
                     cur_a + direction * 1.0,
+                    float(round(cur_a + direction * 1.0)),
                     cur_a + direction * 1.5,
                     cur_a + direction * 2.0,
                     float(round(cur_a + direction * 2.0)),
@@ -1035,9 +1265,14 @@ class SwiftFoil:
                         if neg_anc < cur_a - 0.5:
                             leap_targets.append(neg_anc)
                 leap_targets = list(dict.fromkeys(round(max(-20.0, min(24.0, a)), 3) for a in leap_targets if abs(a - cur_a) >= 0.5))
-                leap_attempts = [(False, False), (True, False), (True, True)]
-                for init_b, use_nn in leap_attempts:
-                    for leap_a in leap_targets:
+                leap_attempts = (
+                    [
+                        (False, False, 0.55, max(110, orig_niglob), leap_targets),
+                        (False, False, 0.40, max(150, orig_niglob), leap_targets[:2]),
+                    ]
+                )
+                for init_b, use_nn, rlx_try, nig_try, lt_list in leap_attempts:
+                    for leap_a in lt_list:
                         if not init_b:
                             self._restore_viscous_state(cur_ckpt)
                         self.oper.givencl = False
@@ -1045,8 +1280,8 @@ class SwiftFoil:
                         self.oper.initbl = init_b
                         self.oper.redowake = True
                         self.oper.use_neural = use_nn
-                        self.param.niglob = max(110, orig_niglob) if not init_b else (90 if not use_nn else 65)
-                        self.param.relax = 0.55 if not init_b else (orig_relax if not use_nn else 0.5)
+                        self.param.niglob = nig_try
+                        self.param.relax = rlx_try
                         try:
                             solve_viscous(self)
                         except Exception:
@@ -1059,6 +1294,66 @@ class SwiftFoil:
                             break
                     if leaped:
                         break
+                if not leaped and cold_leaps == 1:
+                    # Refresh the anchor state cleanly with initbl=True before damped leap
+                    self.oper.givencl = False
+                    self.oper.alpha = 0.001 if abs(cur_a) < 1e-5 else cur_a
+                    self.oper.initbl = True
+                    self.oper.redowake = True
+                    self.oper.use_neural = False
+                    self.param.niglob = max(150, orig_niglob)
+                    self.param.relax = orig_relax
+                    try:
+                        solve_viscous(self)
+                    except Exception:
+                        self.glob.conv = False
+                    if self.glob.conv:
+                        fresh_ckpt = self._snapshot_viscous_state()
+                        for leap_a in leap_targets[:2]:
+                            self._restore_viscous_state(fresh_ckpt)
+                            self.oper.givencl = False
+                            self.oper.alpha = 0.001 if abs(leap_a) < 1e-5 else leap_a
+                            self.oper.initbl = False
+                            self.oper.redowake = True
+                            self.oper.use_neural = False
+                            self.param.niglob = max(150, orig_niglob)
+                            self.param.relax = 0.40
+                            try:
+                                solve_viscous(self)
+                            except Exception:
+                                self.glob.conv = False
+                            if self.glob.conv:
+                                next_a = leap_a
+                                step_used_nn = False
+                                leaped = True
+                                break
+                if not leaped:
+                    cold_attempts = (
+                        [(True, False, orig_relax, 90), (True, True, 0.45, max(110, orig_niglob))]
+                        if in_nn
+                        else [(True, False, orig_relax, 90)]
+                    )
+                    for init_b, use_nn, rlx_try, nig_try in cold_attempts:
+                        for leap_a in leap_targets:
+                            self.oper.givencl = False
+                            self.oper.alpha = 0.001 if abs(leap_a) < 1e-5 else leap_a
+                            self.oper.initbl = init_b
+                            self.oper.redowake = True
+                            self.oper.use_neural = use_nn
+                            self.param.niglob = nig_try
+                            self.param.relax = rlx_try
+                            try:
+                                solve_viscous(self)
+                            except Exception:
+                                self.glob.conv = False
+                            self.oper.use_neural = False
+                            if self.glob.conv:
+                                next_a = leap_a
+                                step_used_nn = use_nn
+                                leaped = True
+                                break
+                        if leaped:
+                            break
                 if not leaped:
                     self._restore_viscous_state(cur_ckpt)
                     break
@@ -1200,10 +1495,12 @@ class SwiftFoil:
         except Exception:
             alpha_seed = 0.0
 
+        inviscid_seed = alpha_seed
         alpha_guess = alpha_seed
-        from .neural_init import is_neural_domain, run_neural_inference
+        from .neural_init import run_neural_inference
 
-        in_nn = is_neural_domain(self.oper.Re, self.oper.Ma)
+        in_nn = self._neural_enabled()
+        used_neural_guess = False
         if in_nn:
             try:
                 test_alphas = np.linspace(-18.0, 22.0, 161)
@@ -1217,7 +1514,6 @@ class SwiftFoil:
                     self.foil.x[0, :],
                     self.foil.x[1, :],
                     force_fallback=True,
-                    cst_w_cache=self._get_cst_cache(),
                     _geo_cache=self._neural_geo_cache,
                 )
                 if res_batch is not None:
@@ -1239,6 +1535,18 @@ class SwiftFoil:
                         alpha_guess = brackets[0][1]
                     else:
                         alpha_guess = float(test_alphas[int(np.argmin(np.abs(diff_cl)))])
+                    used_neural_guess = True
+            except Exception:
+                pass
+
+        if not used_neural_guess:
+            try:
+                env = self._estimate_envelope()
+                a_visc = env["alpha_0"] + target_cl / env["dcl_da"]
+                alpha_visc_seed = float(np.clip(a_visc, env["alpha_stall_neg"], env["alpha_stall_pos"]))
+                if not in_nn:
+                    alpha_seed = alpha_visc_seed
+                alpha_guess = alpha_visc_seed
             except Exception:
                 pass
 
@@ -1250,8 +1558,8 @@ class SwiftFoil:
         self.oper.use_neural = False
         self.param.niglob = 45
         try_order = (
-            [round(alpha_guess, 4), round(alpha_seed, 4)]
-            if abs(target_cl) < 0.25
+            [round(alpha_guess, 4), round(inviscid_seed, 4)]
+            if (not used_neural_guess or abs(target_cl) < 0.25)
             else [round(alpha_seed, 4), round(alpha_guess, 4)]
         )
         for a_try in dict.fromkeys(try_order):
@@ -1357,7 +1665,6 @@ class SwiftFoil:
         orig_relax: float,
     ) -> Optional[float]:
         """Try hopping across a stall bifurcation onto an equilibrium branch beyond current_val."""
-        from .neural_init import is_neural_domain
         from .viscous import solve_viscous
 
         direction = 1.0 if target_val > current_val else -1.0
@@ -1372,7 +1679,7 @@ class SwiftFoil:
         candidates = list(dict.fromkeys(candidates))[:5]
 
         leap_niglob = max(orig_niglob, 120)
-        in_nn = is_neural_domain(self.oper.Re, self.oper.Ma)
+        in_nn = self._neural_enabled()
         saved_verb = self.param.verb
         has_warm = (
             self.glob.U.ndim == 2
@@ -1442,6 +1749,15 @@ class SwiftFoil:
         _total_fails = 0
         _cliff_leaps = 0
         _last_wall_val = current_val
+        env_stall_pos = None
+        env_stall_neg = None
+        if mode == "alpha" and float(getattr(self.oper, "Re", 1e6)) >= 5e3:
+            try:
+                env = self._estimate_envelope()
+                env_stall_pos = env["alpha_stall_pos"]
+                env_stall_neg = env["alpha_stall_neg"]
+            except Exception:
+                pass
 
         while abs(current_val - target_val) > 1e-4:
             _loop_iter += 1
@@ -1459,6 +1775,12 @@ class SwiftFoil:
                     f"[!] Continuation: wall-clock limit ({_MAX_LOOP_TIME:.0f}s) reached at {current_val:.4f}, target={target_val:.4f}.",
                 )
                 break
+            cliff_cap = max_step
+            if mode == "alpha" and env_stall_pos is not None:
+                dist_stall = min(abs(current_val - env_stall_pos), abs(current_val - env_stall_neg))
+                cliff_cap = 0.75 + (max_step - 0.75) * (1.0 - float(np.exp(-((dist_stall / 2.5) ** 2))))
+                if abs(step) > cliff_cap:
+                    step = np.sign(step) * cliff_cap
             if abs(target_val - current_val) < abs(step):
                 step = target_val - current_val
             next_val = current_val + step
@@ -1540,7 +1862,7 @@ class SwiftFoil:
                 if cliff_jump:
                     step = np.sign(step) * min(abs(step), 0.75)
                 else:
-                    step = np.sign(step) * min(abs(step) * 1.5, max_step)
+                    step = np.sign(step) * min(abs(step) * 1.5, max_step, cliff_cap)
                 self.fail_count = 0  # Reset fail count on success
             else:
                 # FAILED: Restore full checkpoint (including Istag/Xt/Is) and shrink step
@@ -1742,6 +2064,7 @@ class SwiftFoil:
             prev_physics = bool(self.glob.conv and not getattr(self.post, "is_neural_result", False))
 
             if self.glob.conv:
+                xt_up, xt_lo = self._get_transition_locations()
                 entry = {
                     "alpha":     float(alpha),
                     "cl":        self.post.cl,
@@ -1749,8 +2072,8 @@ class SwiftFoil:
                     "cm":        self.post.cm,
                     "cdp":       self.post.cdp,
                     "cdf":       self.post.cdf,
-                    "xtr_upper": getattr(self.post, "xtr_upper", self.vsol.Xt[1, 1] if hasattr(self, 'vsol') and hasattr(self.vsol, 'Xt') else 1.0),
-                    "xtr_lower": getattr(self.post, "xtr_lower", self.vsol.Xt[0, 1] if hasattr(self, 'vsol') and hasattr(self.vsol, 'Xt') else 1.0),
+                    "xtr_upper": xt_up,
+                    "xtr_lower": xt_lo,
                     "conv":      True,
                     "source":    "neural" if getattr(self.post, "is_neural_result", False)
                                           else "physics",
@@ -1949,6 +2272,7 @@ class SwiftFoil:
             self.param.relax  = saved_relax
 
             if self.glob.conv:
+                xt_up, xt_lo = self._get_transition_locations()
                 return {
                     "alpha":     alpha_tgt,
                     "cl":        self.post.cl,
@@ -1956,8 +2280,8 @@ class SwiftFoil:
                     "cm":        self.post.cm,
                     "cdp":       self.post.cdp,
                     "cdf":       self.post.cdf,
-                    "xtr_upper": getattr(self.post, "xtr_upper", self.vsol.Xt[1, 1] if hasattr(self, 'vsol') and hasattr(self.vsol, 'Xt') else 1.0),
-                    "xtr_lower": getattr(self.post, "xtr_lower", self.vsol.Xt[0, 1] if hasattr(self, 'vsol') and hasattr(self.vsol, 'Xt') else 1.0),
+                    "xtr_upper": xt_up,
+                    "xtr_lower": xt_lo,
                     "conv":      True,
                     "source":    "interpolated+physics",
                     "_U":        self.glob.U.copy(),
@@ -1989,8 +2313,6 @@ class SwiftFoil:
             self._exhausted_cliff_dirs.clear()
         if hasattr(self, "_neural_geo_cache") and isinstance(self._neural_geo_cache, dict):
             self._neural_geo_cache.clear()
-        if hasattr(self.oper, "_cst_cache"):
-            self.oper._cst_cache = None
         self.isol, self.vsol, self.glob, self.post = Isol(), Vsol(), Glob(), Post()
         self.wake.N, self.wake.x, self.wake.s, self.wake.t = (
             0,

@@ -296,17 +296,32 @@ def test_project_config_roundtrip_types():
         "mach_val": 0.2,
         "re_mode": "Single Point (Reynolds)",
         "re_val": 2.0e6,
+        "solver_strategy": "No AMN Fallback (IBL + IBL+NN)",
+        "amn_tier": "256",
+        "amn_variant": "best",
+        "smart_step": False,
+        "max_iter": 120,
+        "newton_relax": 0.75,
+        "rtol_preset": "1e-5 (Tight)",
+        "use_gmres": False,
         "cst_u_0": 0.19,
     }
     cfg = app.build_project_config(raw_state)
     # Simulate JSON load where int fields may arrive as float
     cfg["n_panels"] = 200.0
     cfg["adapt_cycles"] = 1.0
+    cfg["max_iter"] = 180.0
 
     restored: dict = {}
     app.apply_project_config(restored, json.loads(json.dumps(cfg)))
     assert restored["n_panels"] == 200 and isinstance(restored["n_panels"], int)
     assert restored["adapt_cycles"] == 1 and isinstance(restored["adapt_cycles"], int)
+    assert restored["max_iter"] == 180 and isinstance(restored["max_iter"], int)
+    assert restored["solver_strategy"] == "No AMN Fallback (IBL + IBL+NN)"
+    assert restored["amn_tier"] == "256" and restored["amn_variant"] == "best"
+    assert restored["smart_step"] is False and restored["use_gmres"] is False
+    assert restored["newton_relax"] == pytest.approx(0.75)
+    assert restored["rtol_preset"] == "1e-5 (Tight)"
     assert isinstance(restored["enable_flap"], bool) and restored["enable_flap"] is True
     assert restored["tu_val"] == pytest.approx(0.002)
     assert restored["ks_val"] == pytest.approx(0.0005)
@@ -431,6 +446,105 @@ def test_streamlit_apptest_cst_flap_inviscid_validation_and_aeromoe():
     at.button[-1].click().run()
     assert not at.exception
     assert any("upload a valid airfoil coordinate file" in e.value.lower() for e in at.error)
+
+
+def test_solver_strategy_modes_newton_controls_and_help_view():
+    """Verify Strict Pure IBL, No AMN Fallback, Full AeroMoE, Newton overrides, and Help & Documentation view."""
+    from streamlit.testing.v1 import AppTest
+    from swiftfoil.neural_init import set_model_tier, set_model_variant
+
+    base = {
+        "naca": "8412",
+        "n_panels": 160,
+        "viscous": True,
+        "ncrit": 9.0,
+        "xtr_upper": 1.0,
+        "xtr_lower": 1.0,
+        "continuation": False,
+        "smart_step": False,
+        "mode": "alpha",
+        "target": -15.0,
+        "mach": 0.0,
+        "reynolds": 3e6,
+    }
+
+    # Strict Pure IBL disables AeroMoE initialization and fallback
+    res_pure = app.run_single_analysis({**base, "solver_strategy": "Strict Pure IBL (No AeroMoE)"})
+    assert not res_pure.glob.conv and not res_pure.post.is_neural_result
+
+    # No AMN Fallback blocks AeroMoE fallback on diverged point, still permits IBL+NN init
+    res_nofb = app.run_single_analysis({**base, "solver_strategy": "No AMN Fallback (IBL + IBL+NN)"})
+    assert not res_nofb.glob.conv and not res_nofb.post.is_neural_result
+
+    res_iblnn = app.run_single_analysis(
+        {**base, "target": 11.47, "solver_strategy": "No AMN Fallback (IBL + IBL+NN)"}
+    )
+    assert res_iblnn.glob.conv and res_iblnn.post.solver_source == "IBL+NN"
+
+    try:
+        # Full AeroMoE Surrogate single point + multi-dim sweep with tier/variant and Newton param overrides
+        res_full = app.run_single_analysis(
+            {
+                **base,
+                "naca": "2412",
+                "target": 4.0,
+                "solver_strategy": "Full AeroMoE Surrogate (Fast)",
+                "amn_tier": "128",
+                "amn_variant": "best",
+                "max_iter": 90,
+                "newton_relax": 0.75,
+                "rtol_preset": "1e-5 (Tight)",
+                "use_gmres": False,
+            }
+        )
+        assert res_full.glob.conv and res_full.post.solver_source == "AeroMoE"
+        assert res_full.param.niglob == 90
+        assert res_full.param.relax == pytest.approx(0.75)
+        assert res_full.param.rtol == pytest.approx(1e-5)
+        assert res_full.param.use_gmres is False
+
+        df_full = app.run_multidim_analysis(
+            {
+                "naca": "2412",
+                "n_panels": 120,
+                "viscous": True,
+                "ncrit": 9.0,
+                "xtr_upper": 1.0,
+                "xtr_lower": 1.0,
+                "solver_strategy": "Full AeroMoE Surrogate (Fast)",
+                "amn_tier": "128",
+                "amn_variant": "best",
+                "alpha_mode": "Alpha Sweep",
+                "alpha_val": 0.0,
+                "alpha_start": 0.0,
+                "alpha_end": 4.0,
+                "alpha_step": 4.0,
+                "mach_mode": "Single Point (Mach)",
+                "mach_val": 0.0,
+                "mach_start": 0.0,
+                "mach_end": 0.0,
+                "mach_step": 0.0,
+                "reynolds_mode": "Single Point (Reynolds)",
+                "re_val": 1e6,
+                "re_start": 1e6,
+                "re_end": 1e6,
+                "re_step": 0.0,
+            }
+        )
+        assert len(df_full) == 2
+        assert set(df_full["Solver"]) == {"AeroMoE"}
+    finally:
+        set_model_tier("512")
+        set_model_variant("swa")
+
+    # Verify Help & Documentation view renders cleanly in Streamlit AppTest
+    at = AppTest.from_file(str(REPO_ROOT / "app.py"), default_timeout=180)
+    at.run()
+    assert not at.exception
+    at.radio[0].set_value("Help & Documentation").run()
+    assert not at.exception
+    assert not at.error
+    assert any("SwiftFoil Documentation" in md.value for md in at.markdown)
 
 
 def test_streamlit_live_server_boots_cleanly():

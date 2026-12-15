@@ -115,3 +115,209 @@ def test_cli_aseq_coarse_post_stall_recovery():
     assert by_alpha[-8.0][2] == "IBL" and by_alpha[-8.0][1] > 0.065
     assert by_alpha[-9.0][2] == "IBL"
     assert by_alpha[-10.0][2] == "IBL" and abs(by_alpha[-10.0][0] - 0.1407) < 0.005
+
+
+def test_parallel_sweep_nres_chunking_preserves_xn_and_skips_empty_chunks(monkeypatch):
+    """run_parallel_sweep must not slice 64-node 'xn' by sweep point and must align non-empty chunks."""
+    import argparse
+    import multiprocessing
+    import numpy as np
+    from swiftfoil import cli
+
+    captured_calls = []
+
+    class FakePool:
+        def __init__(self, processes=None):
+            self.processes = processes
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def starmap(self, func, pool_args):
+            captured_calls.append(list(pool_args))
+            out = []
+            for chunk, *_rest in pool_args:
+                out.append([
+                    {
+                        "sweep_var": float(v),
+                        "alpha": float(v),
+                        "cl": 0.1 * float(v),
+                        "cd": 0.01,
+                        "cm": 0.0,
+                        "l_d": 10.0 * float(v),
+                        "xt_up": 0.5,
+                        "xt_lo": 0.5,
+                        "solver": "IBL",
+                    }
+                    for v in chunk
+                ])
+            return out
+
+    monkeypatch.setattr(multiprocessing, "Pool", FakePool)
+
+    base_args = argparse.Namespace(
+        alpha=None, cl=None, re=1e6, mach=0.0, ncrit=9.0,
+        turbulence=0.0, roughness=0.0, xtr=[1.0, 1.0],
+        flap=None, adapt=0, cores=4,
+    )
+    foil_kwargs = {"naca": "0012", "npanel": 80}
+
+    # Test both 70 points (> 64, old IndexError regression) and exact 64 points (len == len(xn))
+    for n_pts, lo, hi in [(70, -2.0, 2.0), (64, 1.0, 5.0)]:
+        captured_calls.clear()
+        sweep_vals = np.linspace(lo, hi, n_pts)
+        results = cli.run_parallel_sweep(foil_kwargs, "alpha", sweep_vals, base_args, True, cores=4)
+        assert len(results) == n_pts
+        assert len(captured_calls) == 1
+        pool_args = captured_calls[0]
+        assert len(pool_args) >= 1
+        for chunk, _, _, _, _, nres_c in pool_args:
+            assert nres_c is not None
+            assert np.asarray(nres_c["xn"]).shape == (64,)
+            assert len(nres_c["CL"]) == len(chunk)
+            assert np.allclose(nres_c["target_alphas"], chunk, atol=1e-9)
+
+
+def test_cli_no_smart_no_amn_and_full_amn_modes():
+    """Verify --no-smart (allows AMN), --no-amn (disables AMN), and --full-amn (pure AMN)."""
+    from swiftfoil.core import SwiftFoil
+
+    # Python Oper API parity: full_amn & allow_amn
+    f_full = SwiftFoil(naca="8412")
+    f_full.setoper(alpha=5.0, Re=3e6, Ma=0.0, visc=True)
+    f_full.oper.full_amn = True
+    f_full.solve()
+    assert f_full.glob.conv and f_full.post.solver_source == "AeroMoE"
+
+    f_no_amn = SwiftFoil(naca="8412")
+    f_no_amn.setoper(alpha=-15.0, Re=3e6, Ma=0.0, visc=True)
+    f_no_amn.oper.allow_amn = False
+    f_no_amn.solve()
+    assert not f_no_amn.glob.conv and not f_no_amn.post.is_neural_result
+
+    # CLI --no-smart allows AeroMoE_Net (IBL+NN and AeroMoE fallback)
+    p_ns_nn = _run_cli("-n", "8412", "-a", "11.47", "-r", "3e6", "--no-smart")
+    assert "Solver:       IBL+NN" in p_ns_nn.stdout
+
+    p_ns_amn = _run_cli("-n", "8412", "-a", "-15.0", "-r", "3e6", "--no-smart")
+    assert "Solver:       AeroMoE" in p_ns_amn.stdout
+
+    # CLI --no-amn disables AeroMoE_Net everywhere
+    p_no_amn = subprocess.run(
+        [sys.executable, "-m", "swiftfoil", "-n", "8412", "-a", "-15.0", "-r", "3e6", "--no-smart", "--no-amn"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert p_no_amn.returncode != 0
+    assert "AeroMoE" not in p_no_amn.stdout
+
+    # CLI --full-amn computes fast sweeps directly from AeroMoE_Net (alpha and cl)
+    p_full_a = _run_cli("-n", "8412", "--aseq", "-4", "4", "4", "-r", "3e6", "--full-amn")
+    assert all(tok in p_full_a.stdout for tok in ("-4.000", "0.000", "4.000"))
+    assert p_full_a.stdout.count("AeroMoE") >= 3
+
+    p_full_cl = _run_cli("-n", "8412", "--cseq", "0", "1", "0.5", "-r", "3e6", "--full-amn")
+    assert all(tok in p_full_cl.stdout for tok in ("0.0000", "0.500", "1.0000"))
+    assert p_full_cl.stdout.count("AeroMoE") >= 3
+
+    # CLI rejects mutually exclusive --no-amn + --full-amn
+    p_conflict = subprocess.run(
+        [sys.executable, "-m", "swiftfoil", "-n", "8412", "-a", "5", "-r", "3e6", "--no-amn", "--full-amn"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert p_conflict.returncode != 0
+    assert "--no-amn and --full-amn" in p_conflict.stderr
+
+
+def test_cli_extended_solver_and_sweep_controls(tmp_path):
+    """Verify --no-amn-fallback, --amn-tier/--amn-variant, --sweep-order, --no-pass2, Newton overrides, --summary, and --json-polar."""
+    from swiftfoil.core import SwiftFoil
+
+    # Python Oper API parity: allow_amn_fallback=False blocks pure AeroMoE fallback
+    f_strict = SwiftFoil(naca="8412")
+    f_strict.setoper(alpha=-15.0, Re=3e6, Ma=0.0, visc=True)
+    f_strict.oper.allow_amn = True
+    f_strict.oper.allow_amn_fallback = False
+    f_strict.solve(smart_step=False)
+    assert not f_strict.glob.conv and not f_strict.post.is_neural_result
+
+    # CLI --no-amn-fallback still allows IBL+NN init, but blocks pure AeroMoE fallback
+    p_iblnn = _run_cli("-n", "8412", "-a", "11.47", "-r", "3e6", "--no-smart", "--no-amn-fallback")
+    assert "Solver:       IBL+NN" in p_iblnn.stdout
+
+    p_no_fb = subprocess.run(
+        [sys.executable, "-m", "swiftfoil", "-n", "8412", "-a", "-15.0", "-r", "3e6", "--no-smart", "--no-amn-fallback"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert p_no_fb.returncode != 0
+    assert "AeroMoE" not in p_no_fb.stdout
+
+    # --amn-tier and --amn-variant with --full-amn
+    p_tier = _run_cli("-n", "2412", "-a", "3.0", "-r", "1e6", "--full-amn", "--amn-tier", "128", "--amn-variant", "best")
+    assert "Solver:       AeroMoE" in p_tier.stdout
+
+    # --sweep-order sequential, --no-pass2, --summary, --json-polar
+    json_out = tmp_path / "polar_out.json"
+    p_seq = _run_cli(
+        "-n", "0012", "--aseq", "-2", "4", "2", "-r", "1e6",
+        "--sweep-order", "sequential", "--no-pass2", "--summary", "--json-polar", str(json_out),
+    )
+    pos_m2 = p_seq.stdout.find(" -2.000 |  -2.000 |")
+    pos_0 = p_seq.stdout.find("  0.000 |   0.000 |")
+    pos_p2 = p_seq.stdout.find("  2.000 |   2.000 |")
+    assert 0 <= pos_m2 < pos_0 < pos_p2
+    assert "[Summary] Total: 4 | IBL:" in p_seq.stdout
+    assert "Failed: 0 | Time:" in p_seq.stdout
+    assert json_out.exists()
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert payload["airfoil"] == "NACA 0012"
+    assert payload["count"] == 4 and len(payload["points"]) == 4
+
+    # Newton overrides (--relax, --rtol, --no-gmres, --solver-verb)
+    p_newton = _run_cli(
+        "-n", "0012", "-a", "4.0", "-r", "1e6",
+        "--relax", "0.7", "--rtol", "1e-5", "--no-gmres", "--solver-verb", "0",
+    )
+    assert "Cl:" in p_newton.stdout
+
+    # Validation errors for invalid/conflicting flags
+    for bad_flags, err_tok in [
+        (["--no-amn-fallback", "--full-amn"], "--no-amn-fallback and --full-amn"),
+        (["--relax", "2.5"], "--relax"),
+        (["--rtol", "0"], "--rtol"),
+    ]:
+        p_bad = subprocess.run(
+            [sys.executable, "-m", "swiftfoil", "-n", "0012", "-a", "2", *bad_flags],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert p_bad.returncode != 0
+        assert err_tok in p_bad.stderr
+
+    # Help text includes updated solver controls and usage examples
+    p_help = _run_cli("--help")
+    for tok in (
+        "--no-amn-fallback",
+        "--amn-tier {128,256,512,ensemble}",
+        "(default: 512)",
+        "--sweep-order {auto,sequential,center-outward}",
+        "--json-polar",
+        "--summary",
+        "SOLVER MODES & ATTRIBUTION:",
+    ):
+        assert tok in p_help.stdout
+
+

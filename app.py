@@ -11,14 +11,16 @@ Features Included:
   - Trailing Edge Flap Kinematics & Curvature/Cp Adaptive Mesh Refinement
   - Viscous & Inviscid Solvers with e^N + Environmental Tu/ks Transition Sync
   - Automated Parametric Sweeps (Alpha, Cl, Mach, Reynolds) with BL Continuation
+  - Unified Solver & AeroMoE_Net Controls (Auto Hybrid, No-Fallback, Pure IBL, Full AeroMoE,
+    Model Tier/Variant selection, Smart Stepping, and Newton Tuning)
   - Cl = 0.0 Stabilization & Transparent Solver Attribution (IBL / IBL+NN / AeroMoE)
   - Interactive Plotly Charts (Pressure, Boundary Layer, Drag Polars, 3D Wing)
-  - PROFOIL-style Geometric Diagnostics & Biot-Savart Off-Body Velocity Calculator
+  - PROFOIL-style Geometric Diagnostics, Biot-Savart Flow Probe, & Built-in Help Guide
   - Multi-Airfoil Comparison Mode, Real Project State Save/Load, & Data Export
 
 Developer: Eng. Gamil Abdullah Al-Sharif
 Contact: mely104haja@gmail.com
-Version: 1.2.0
+Version: 1.3.0
 ================================================================================
 """
 
@@ -86,8 +88,71 @@ def _effective_target(val: float, is_cl: bool) -> float:
     return v
 
 
+SOLVER_STRATEGIES = (
+    "Auto Hybrid (IBL + AeroMoE)",
+    "No AMN Fallback (IBL + IBL+NN)",
+    "Strict Pure IBL (No AeroMoE)",
+    "Full AeroMoE Surrogate (Fast)",
+)
+RTOL_PRESETS = {
+    "Auto (1e-4)": None,
+    "1e-5 (Tight)": 1e-5,
+    "1e-6 (Ultra)": 1e-6,
+    "1e-3 (Loose)": 1e-3,
+}
+
+
+def _apply_solver_controls(M: SwiftFoil, params: Dict[str, Any]) -> None:
+    """Apply AeroMoE strategy, tier/variant selection, and Newton solver overrides."""
+    strategy = str(params.get("solver_strategy", SOLVER_STRATEGIES[0]))
+    if strategy == "Strict Pure IBL (No AeroMoE)":
+        M.oper.allow_amn = False
+        M.oper.allow_amn_fallback = False
+        M.oper.full_amn = False
+    elif strategy == "No AMN Fallback (IBL + IBL+NN)":
+        M.oper.allow_amn = True
+        M.oper.allow_amn_fallback = False
+        M.oper.full_amn = False
+    elif strategy == "Full AeroMoE Surrogate (Fast)":
+        M.oper.allow_amn = True
+        M.oper.allow_amn_fallback = True
+        M.oper.full_amn = True
+    else:
+        M.oper.allow_amn = True
+        M.oper.allow_amn_fallback = True
+        M.oper.full_amn = False
+
+    if M.oper.allow_amn:
+        tier = params.get("amn_tier")
+        variant = params.get("amn_variant")
+        if tier is not None or variant is not None:
+            try:
+                from swiftfoil.neural_init import set_model_tier, set_model_variant
+
+                if tier is not None:
+                    set_model_tier(str(tier))
+                if variant is not None:
+                    set_model_variant(str(variant))
+            except Exception:
+                pass
+
+    relax_val = float(params.get("newton_relax", 0.0) or 0.0)
+    if 0.0 < relax_val <= 2.0:
+        M.param.relax = relax_val
+
+    if "rtol" in params and params["rtol"] is not None:
+        M.param.rtol = float(params["rtol"])
+    else:
+        preset_rtol = RTOL_PRESETS.get(str(params.get("rtol_preset", "Auto (1e-4)")))
+        if preset_rtol is not None:
+            M.param.rtol = float(preset_rtol)
+
+    if "use_gmres" in params:
+        M.param.use_gmres = bool(params["use_gmres"])
+
+
 def _configure_foil_params(M: SwiftFoil, params: Dict[str, Any], default_iter: int = 150) -> None:
-    """Apply flow, transition, roughness, turbulence, and iteration controls cleanly."""
+    """Apply flow, transition, roughness, turbulence, iteration, and AMN controls cleanly."""
     M.param.ncrit = float(params.get("ncrit", 9.0))
     M.param.Tu = float(params.get("Tu", 0.0))
     M.param.ks = float(params.get("ks", 0.0))
@@ -99,6 +164,7 @@ def _configure_foil_params(M: SwiftFoil, params: Dict[str, Any], default_iter: i
     M.param.doplot = False
     M.param.niglob = int(params.get("max_iter", default_iter))
     M.param.timeout = params.get("timeout", None)
+    _apply_solver_controls(M, params)
 
 
 def _is_target_adherent(
@@ -394,8 +460,20 @@ def run_single_analysis(
     viscous = bool(params["viscous"])
     Re_val = float(params["reynolds"])
     Ma_val = float(params["mach"])
+    smart_step = bool(params.get("smart_step", True))
 
-    if params.get("continuation") and (not is_cl) and abs(eff_target) > 3.0 and viscous:
+    if M.oper.full_amn and viscous:
+        if progress_callback:
+            progress_callback("Evaluating Pure AeroMoE Surrogate...", 0.6)
+        if is_cl:
+            M.setoper(cl=eff_target, Re=Re_val, Ma=Ma_val, visc=True)
+        else:
+            M.setoper(alpha=eff_target, Re=Re_val, Ma=Ma_val, visc=True)
+        try:
+            M.solve(smart_step=False)
+        except Exception:
+            M.glob.conv = False
+    elif smart_step and params.get("continuation") and (not is_cl) and abs(eff_target) > 3.0 and viscous:
         steps = np.linspace(0.0, eff_target, max(4, int(abs(eff_target) / 2.5)))
         for i, a_step in enumerate(steps):
             if progress_callback:
@@ -432,12 +510,21 @@ def run_single_analysis(
         else:
             M.setoper(alpha=eff_target, Re=Re_val, Ma=Ma_val, visc=viscous)
         try:
-            M.solve(smart_step=True)
+            M.solve(smart_step=smart_step)
         except Exception:
             M.glob.conv = False
+        if (not smart_step) and viscous and (not M.glob.conv) and M._neural_enabled():
+            M.oper.initbl = True
+            M.oper.use_neural = True
+            try:
+                M.solve(smart_step=False)
+            except Exception:
+                M.glob.conv = False
+            finally:
+                M.oper.use_neural = False
 
     if not _is_target_adherent(M, eff_target, is_cl=is_cl, viscous=viscous, alpha_tol=0.05, cl_tol=0.005):
-        if viscous:
+        if viscous and M.oper.allow_amn and (M.oper.allow_amn_fallback or M.oper.full_amn):
             ok = M._apply_pure_neural_cl_fallback(eff_target) if is_cl else M._apply_pure_neural_fallback(eff_target)
             if not ok:
                 M.glob.conv = False
@@ -464,6 +551,8 @@ def _preseed_neural_sweep(
     """Batch-evaluate AeroMoE_Net for sweep points when (Re, Mach) is in training domain."""
     from swiftfoil.neural_init import is_neural_domain, run_neural_inference
 
+    if not getattr(M.oper, "allow_amn", True):
+        return None
     if not is_neural_domain(float(Re_val), float(Ma_val)):
         return None
 
@@ -558,12 +647,21 @@ def run_multidim_analysis(
 
     from swiftfoil.neural_init import is_neural_domain
 
+    smart_step = bool(params.get("smart_step", True))
+
     for m_val in mach_arr:
         for r_val in re_arr:
             M = clone_geometry_template(M_template)
             _configure_foil_params(M, params, default_iter=150)
-            in_nn = is_neural_domain(float(r_val), float(m_val))
-            nres = _preseed_neural_sweep(M, np.asarray(alpha_arr, dtype=float), alpha_is_cl, float(r_val), float(m_val)) if (viscous and in_nn) else None
+            allow_amn = bool(getattr(M.oper, "allow_amn", True))
+            allow_fb = bool(getattr(M.oper, "allow_amn_fallback", True))
+            full_amn = bool(getattr(M.oper, "full_amn", False))
+            in_nn = allow_amn and is_neural_domain(float(r_val), float(m_val))
+            nres = (
+                _preseed_neural_sweep(M, np.asarray(alpha_arr, dtype=float), alpha_is_cl, float(r_val), float(m_val))
+                if (viscous and in_nn)
+                else None
+            )
 
             prev_physics_conv = False
             for i, a_val in enumerate(alpha_arr):
@@ -576,6 +674,7 @@ def run_multidim_analysis(
                 if (
                     prev_physics_conv
                     and viscous
+                    and (not full_amn)
                     and M.glob.U.ndim == 2
                     and M.glob.U.shape[1] == (M.foil.N + M.wake.N)
                 ):
@@ -600,37 +699,40 @@ def run_multidim_analysis(
                     else:
                         M.setoper(alpha=eff_target, Re=float(r_val), Ma=float(m_val), visc=viscous)
 
-                    M.solve(smart_step=False)
-                    if not M.glob.conv and viscous and in_nn and nres is not None:
-                        try:
-                            if alpha_is_cl and "target_alphas" in nres:
-                                M.oper.alpha = float(nres["target_alphas"][i])
-                            M.oper.initbl = True
-                            M.oper.use_neural = True
-                            M.solve(smart_step=False)
-                        except Exception:
-                            pass
-                        finally:
-                            M.oper.use_neural = False
+                    if full_amn and viscous:
+                        M.solve_pure_amn()
+                    else:
+                        M.solve(smart_step=False)
+                        if not M.glob.conv and viscous and in_nn and nres is not None:
+                            try:
+                                if alpha_is_cl and "target_alphas" in nres:
+                                    M.oper.alpha = float(nres["target_alphas"][i])
+                                M.oper.initbl = True
+                                M.oper.use_neural = True
+                                M.solve(smart_step=False)
+                            except Exception:
+                                pass
+                            finally:
+                                M.oper.use_neural = False
 
-                    if not M.glob.conv and viscous:
-                        if saved_ckpt is not None:
-                            M._restore_viscous_state(saved_ckpt)
-                            M._last_conv_alpha, M._last_conv_cond = saved_last_cond
-                            M.glob.conv = True
-                            M.post.is_neural_result = False
-                            if alpha_is_cl:
-                                M.setoper(cl=eff_target, Re=float(r_val), Ma=float(m_val), visc=viscous)
-                            else:
-                                M.setoper(alpha=eff_target, Re=float(r_val), Ma=float(m_val), visc=viscous)
-                        M.solve(smart_step=True)
+                        if not M.glob.conv and viscous and smart_step:
+                            if saved_ckpt is not None:
+                                M._restore_viscous_state(saved_ckpt)
+                                M._last_conv_alpha, M._last_conv_cond = saved_last_cond
+                                M.glob.conv = True
+                                M.post.is_neural_result = False
+                                if alpha_is_cl:
+                                    M.setoper(cl=eff_target, Re=float(r_val), Ma=float(m_val), visc=viscous)
+                                else:
+                                    M.setoper(alpha=eff_target, Re=float(r_val), Ma=float(m_val), visc=viscous)
+                            M.solve(smart_step=True)
                 except Exception:
                     M.glob.conv = False
 
                 is_neural = bool(getattr(M.post, "is_neural_result", False))
                 adherent = _is_target_adherent(M, eff_target, is_cl=alpha_is_cl, viscous=viscous, alpha_tol=0.1, cl_tol=0.01)
 
-                if not adherent and viscous and in_nn:
+                if not adherent and viscous and in_nn and (allow_fb or full_amn):
                     ok = M._apply_pure_neural_cl_fallback(eff_target) if alpha_is_cl else M._apply_pure_neural_fallback(eff_target)
                     is_neural = bool(getattr(M.post, "is_neural_result", False))
                     adherent = bool(ok and M.glob.conv)
@@ -1049,23 +1151,47 @@ CONFIG_WIDGET_KEYS = (
     "re_end",
     "re_step",
     "do_continuation",
+    "solver_strategy",
+    "amn_tier",
+    "amn_variant",
+    "smart_step",
+    "max_iter",
+    "newton_relax",
+    "rtol_preset",
+    "use_gmres",
 )
 
 
-_INT_CONFIG_KEYS = {"n_panels", "adapt_cycles"}
-_BOOL_CONFIG_KEYS = {"enable_flap", "viscous", "do_continuation"}
-_STR_CONFIG_KEYS = {"geom_source", "naca_code", "alpha_mode", "mach_mode", "re_mode"}
+_INT_CONFIG_KEYS = {"n_panels", "adapt_cycles", "max_iter"}
+_BOOL_CONFIG_KEYS = {"enable_flap", "viscous", "do_continuation", "smart_step", "use_gmres"}
+_STR_CONFIG_KEYS = {
+    "geom_source",
+    "naca_code",
+    "alpha_mode",
+    "mach_mode",
+    "re_mode",
+    "solver_strategy",
+    "amn_tier",
+    "amn_variant",
+    "rtol_preset",
+}
 
 _VALID_CHOICES = {
     "geom_source": ("NACA 4/5 Digit", "CST Weights", "Upload Coordinates (.dat)"),
     "alpha_mode": ("Single Point (Alpha)", "Single Point (Target Cl)", "Alpha Sweep", "Cl Sweep"),
     "mach_mode": ("Single Point (Mach)", "Mach Sweep"),
     "re_mode": ("Single Point (Reynolds)", "Reynolds Sweep"),
+    "solver_strategy": SOLVER_STRATEGIES,
+    "amn_tier": ("512", "256", "128", "ensemble"),
+    "amn_variant": ("swa", "npz", "best"),
+    "rtol_preset": tuple(RTOL_PRESETS.keys()),
 }
 
 _WIDGET_BOUNDS = {
     "n_panels": (60, 400),
     "adapt_cycles": (0, 5),
+    "max_iter": (20, 500),
+    "newton_relax": (0.0, 2.0),
     "flap_hinge": (0.05, 0.95),
     "flap_def": (-40.0, 40.0),
     "ncrit": (1.0, 15.0),
@@ -1208,6 +1334,14 @@ def _init_session_defaults() -> None:
         "re_end": 3.0e6,
         "re_step": 5.0e5,
         "do_continuation": False,
+        "solver_strategy": SOLVER_STRATEGIES[0],
+        "amn_tier": "512",
+        "amn_variant": "swa",
+        "smart_step": True,
+        "max_iter": 150,
+        "newton_relax": 0.0,
+        "rtol_preset": "Auto (1e-4)",
+        "use_gmres": True,
     }
     for i, val in enumerate(DEFAULT_CST_UPPER):
         defaults[f"cst_u_{i}"] = val
@@ -1277,6 +1411,81 @@ def _apply_custom_css() -> None:
     )
 
 
+def _render_help_page() -> None:
+    """Render structured reference documentation for GUI and CLI workflows."""
+    st.markdown("## 📘 SwiftFoil Documentation & Solver Reference")
+    st.caption(
+        "Coupled higher-order Panel Method + Integral Boundary Layer (IBL) engine with smooth Newton-Raphson Jacobians and AeroMoE_Net warm-starting."
+    )
+
+    h1, h2, h3, h4 = st.tabs(
+        ["⚙️ Solver Modes", "🌊 Physics & Transition", "📐 Geometry & Probes", "💻 CLI Reference"]
+    )
+
+    with h1:
+        st.markdown(
+            """
+### Solver Execution Strategies
+SwiftFoil selects between exact coupled boundary-layer physics (`IBL`), neural boundary-layer initialization (`IBL+NN`), and the fast `AeroMoE` surrogate (`8e3 <= Re <= 3.5e7`, `0 <= Mach <= 0.80`):
+
+| Mode | Sidebar Option / CLI Flag | Behavior |
+| :--- | :--- | :--- |
+| **Auto Hybrid (Default)** | `Auto Hybrid (IBL + AeroMoE)` | Runs pure coupled `IBL`; if stalled/diverged, initializes BL via `AeroMoE_Net` (`IBL+NN`), falling back to `AeroMoE` only when physics fails. |
+| **Strict Coupled Physics** | `No AMN Fallback` / `--no-amn-fallback` | Allows `IBL+NN` initialization, **forbids** pure `AeroMoE` surrogate fallback. Every converged point is an exact IBL Newton solution. |
+| **Strict Pure IBL** | `Strict Pure IBL` / `--no-amn` | Disables `AeroMoE_Net` completely for both initialization and fallback (`--no-smart` also disables continuation). |
+| **Fast Surrogate** | `Full AeroMoE Surrogate` / `--full-amn` | Evaluates viscous forces directly via `AeroMoE_Net` without running the coupled Newton solver. |
+
+### AeroMoE Model & Newton Tuning
+- **Capacity Tier (`--amn-tier`)**: `512` (default, highest single-model accuracy), `256`, `128` (fastest), or `ensemble`.
+- **Checkpoint Variant (`--amn-variant`)**: `swa` (default stochastic weight averaging), `npz`, or `best`.
+- **Smart Stepping (`--no-smart` disables)**: Uses closed-form aerodynamic envelope estimators (`alpha_0`, `dCl/dalpha`, `alpha_stall`) and `C^∞`-smoothed separation/slip-velocity kernels for reliable post-stall convergence.
+- **Newton Under-Relaxation (`--relax`)**: Leave at `0.0 (Auto)` for physics-guided adaptive relaxation (`0.30..0.95` based on `max(Hk)` and residual monotone ratio), or fix a value in `(0, 2]`.
+"""
+        )
+
+    with h2:
+        st.markdown(
+            """
+### Boundary Layer & Transition Physics
+- **e^N Transition Method (`--ncrit`)**: Predicts natural transition via Orr-Sommerfeld spatial amplification (`9.0` = clean wind tunnel, `4.0` = turbulent environment).
+- **Environmental Sync (`-Tu`, `-ks`)**: Automatically reduces effective `Ncrit` from freestream turbulence intensity `Tu` (Mack's relation) and equivalent sand-grain roughness `ks/c`.
+- **Forced Transition Trips (`--xtr TOP BOTTOM`)**: Forces laminar-to-turbulent trip upstream of natural transition (`1.0` = natural transition only).
+- **Smooth IBL Regularization**: Uses overflow-safe softplus separation upwinding (`_get_upw_njit`), smooth wall slip-velocity cap (`_get_Us_njit`), hyperbolic equilibrium/shape floors (`_get_cteq_njit`, `_get_Hs_njit`), and exact Karman-Tsien Mach² compressibility.
+"""
+        )
+
+    with h3:
+        st.markdown(
+            """
+### Geometry, Flaps & Flow Diagnostics
+- **Airfoil Sources**: Standard NACA 4/5-digit profiles, 8-weight Class Shape Transformation (`CST(4,4)`), or custom coordinate files (Selig, Lednicer, MSES `.dat`/`.txt`).
+- **TE Flap Kinematics (`--flap X_HINGE DEF_DEG`)**: Smoothly deflects the trailing edge behind `x/c` and computes flap hinge moment coefficient `Ch`.
+- **Adaptive Mesh Refinement (`--adapt N`)**: Redistributes panels around high curvature and pressure recovery gradients after initial convergence.
+- **Biot-Savart Probe (`--vel X Z`)**: Evaluates local velocity `(Vx, Vz)`, normalized speed `|V|/Vinf`, and off-body `Cp` anywhere around the airfoil.
+"""
+        )
+
+    with h4:
+        st.markdown(
+            """
+### CLI Quick Reference
+```bash
+# Single point with environmental Tu/ks and Adaptive Mesh Refinement
+python -m swiftfoil -n 2412 -a 4 -r 1e6 -Tu 0.002 -ks 0.0005 --adapt 2
+
+# Strict coupled sweep (allow IBL+NN init, forbid AeroMoE fallback) + summary + JSON
+python -m swiftfoil -n 8412 --aseq -16 18 1 -r 3e6 --no-amn-fallback --rearrange --summary --json-polar polar.json
+
+# Strict pure IBL without smart stepping or neural aid
+python -m swiftfoil -n 0012 -a 6 -r 1e6 --no-amn --no-smart --relax 0.7 --rtol 1e-5
+
+# Fast pure AeroMoE sweep with tier 128
+python -m swiftfoil -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --amn-variant best --summary
+```
+"""
+        )
+
+
 def render_app() -> None:
     """Render the complete SwiftFoil Pro Streamlit application."""
     st.set_page_config(
@@ -1307,7 +1516,7 @@ def render_app() -> None:
         st.markdown("<h2 style='text-align: center; color: #00BFFF; margin-bottom:0;'>SwiftFoil Pro</h2>", unsafe_allow_html=True)
         st.markdown("<p style='text-align: center; font-size:13px; opacity:0.7;'>Interactive Boundary Layer Solver</p><hr>", unsafe_allow_html=True)
 
-        view_mode = st.radio("🖥️ Dashboard View", ["Run Analysis", "Compare Saved Runs"])
+        view_mode = st.radio("🖥️ Dashboard View", ["Run Analysis", "Compare Saved Runs", "Help & Documentation"])
         st.markdown("<br>", unsafe_allow_html=True)
 
         if view_mode == "Run Analysis":
@@ -1329,10 +1538,15 @@ def render_app() -> None:
                 export_slot = st.empty()
 
             with st.expander("📐 Geometry & Mesh Definition", expanded=True):
-                geom_source = st.radio("Geometry Source", ["NACA 4/5 Digit", "CST Weights", "Upload Coordinates (.dat)"], key="geom_source")
+                geom_source = st.radio(
+                    "Geometry Source",
+                    ["NACA 4/5 Digit", "CST Weights", "Upload Coordinates (.dat)"],
+                    key="geom_source",
+                    help="Choose analytical NACA 4/5-digit generation, parametric 8-weight CST airfoil, or custom .dat/.txt coordinates.",
+                )
                 naca_code, coords_array, cst_u, cst_l, geom_name = None, None, None, None, None
                 if geom_source == "NACA 4/5 Digit":
-                    naca_code = st.text_input("NACA Code", key="naca_code")
+                    naca_code = st.text_input("NACA Code", key="naca_code", help="4-digit (e.g., 0012, 2412) or 5-digit (e.g., 23012) NACA designation.")
                 elif geom_source == "CST Weights":
                     cst_u = [st.slider(f"Upper w{i}", 0.0, 1.0, step=0.05, key=f"cst_u_{i}") for i in range(4)]
                     cst_l = [st.slider(f"Lower w{i}", -1.0, 0.0, step=0.05, key=f"cst_l_{i}") for i in range(4)]
@@ -1345,9 +1559,9 @@ def render_app() -> None:
                         else:
                             geom_name = f"Custom ({uploaded.name})"
 
-                n_panels = st.slider("Surface Panels", 60, 400, step=20, key="n_panels")
+                n_panels = st.slider("Surface Panels", 60, 400, step=20, key="n_panels", help="Panel count around airfoil contour (160 recommended for balanced speed and accuracy).")
                 st.markdown("**Trailing Edge Flap Kinematics**")
-                enable_flap = st.checkbox("Deploy TE Flap", key="enable_flap")
+                enable_flap = st.checkbox("Deploy TE Flap", key="enable_flap", help="Deflect the trailing-edge flap behind hinge x/c and compute hinge moment Ch.")
                 flap_hinge, flap_def = None, 0.0
                 if enable_flap:
                     c1, c2 = st.columns(2)
@@ -1355,18 +1569,18 @@ def render_app() -> None:
                     flap_def = c2.number_input("Deflection (°)", -40.0, 40.0, step=1.0, key="flap_def")
 
             with st.expander("🌬️ Flow Physics & Environment", expanded=True):
-                viscous = st.toggle("Enable Viscous Boundary Layer", key="viscous")
+                viscous = st.toggle("Enable Viscous Boundary Layer", key="viscous", help="Couple integral boundary-layer & wake displacement equations with the outer potential flow.")
                 if viscous:
-                    ncrit = st.slider("Base Ncrit (e^N)", 1.0, 15.0, step=0.5, key="ncrit")
+                    ncrit = st.slider("Base Ncrit (e^N)", 1.0, 15.0, step=0.5, key="ncrit", help="Tollmien-Schlichting critical amplification factor (9.0 = clean tunnel, 4.0 = turbulent air).")
                     e1, e2 = st.columns(2)
-                    tu_val = e1.number_input("Turbulence Tu", 0.0, 0.2, step=0.001, format="%.4f", key="tu_val")
-                    ks_val = e2.number_input("Roughness ks/c", 0.0, 0.01, step=0.0001, format="%.4f", key="ks_val")
+                    tu_val = e1.number_input("Turbulence Tu", 0.0, 0.2, step=0.001, format="%.4f", key="tu_val", help="Freestream turbulence intensity (reduces effective Ncrit via Mack's relation).")
+                    ks_val = e2.number_input("Roughness ks/c", 0.0, 0.01, step=0.0001, format="%.4f", key="ks_val", help="Equivalent sand-grain surface roughness ratio ks/c.")
                     eff_ncrit = compute_effective_ncrit(ncrit, tu_val, ks_val)
                     if tu_val > 0.0 or ks_val > 0.0:
                         st.caption(f"Effective Ncrit = {eff_ncrit:.2f} (synced from Tu/ks)")
                     c3, c4 = st.columns(2)
-                    xtr_u = c3.number_input("Trip Upper", 0.0, 1.0, step=0.05, key="xtr_u")
-                    xtr_l = c4.number_input("Trip Lower", 0.0, 1.0, step=0.05, key="xtr_l")
+                    xtr_u = c3.number_input("Trip Upper", 0.0, 1.0, step=0.05, key="xtr_u", help="Forced upper-surface transition x/c (1.0 = natural free transition).")
+                    xtr_l = c4.number_input("Trip Lower", 0.0, 1.0, step=0.05, key="xtr_l", help="Forced lower-surface transition x/c (1.0 = natural free transition).")
                 else:
                     ncrit, tu_val, ks_val, xtr_u, xtr_l = 9.0, 0.0, 0.0, 1.0, 1.0
 
@@ -1386,7 +1600,7 @@ def render_app() -> None:
                 st.markdown("**2. Mach Dimension**")
                 mach_mode = st.selectbox("Mach Mode", ["Single Point (Mach)", "Mach Sweep"], key="mach_mode")
                 if mach_mode == "Single Point (Mach)":
-                    mach_val = st.number_input("Mach Value", 0.0, 0.85, step=0.05, key="mach_val")
+                    mach_val = st.number_input("Mach Value", 0.0, 0.85, step=0.05, key="mach_val", help="Subsonic Karman-Tsien Mach number (AeroMoE trained up to Mach 0.80).")
                     mach_start = mach_end = mach_step = 0.0
                 else:
                     c1, c2, c3 = st.columns(3)
@@ -1411,9 +1625,27 @@ def render_app() -> None:
                 do_continuation = False
                 adapt_cycles = 0
                 if is_single_point:
-                    adapt_cycles = st.number_input("Adaptive Mesh Cycles (--adapt)", 0, 5, step=1, key="adapt_cycles")
+                    adapt_cycles = st.number_input("Adaptive Mesh Cycles (--adapt)", 0, 5, step=1, key="adapt_cycles", help="Re-panel airfoil around pressure/curvature gradients after initial convergence.")
                     if alpha_mode == "Single Point (Alpha)":
-                        do_continuation = st.checkbox("Deep Stall Continuation", key="do_continuation")
+                        do_continuation = st.checkbox("Deep Stall Continuation", key="do_continuation", help="Ramp alpha outward from 0° in viscous steps before solving deep angles.")
+
+                with st.expander("🔧 Solver & AeroMoE Controls", expanded=False):
+                    solver_strategy = st.selectbox(
+                        "Solver Strategy",
+                        list(SOLVER_STRATEGIES),
+                        key="solver_strategy",
+                        help="Control coupled IBL vs. AeroMoE_Net initialization/fallback behavior (mirrors --no-amn-fallback, --no-amn, --full-amn).",
+                    )
+                    n1, n2 = st.columns(2)
+                    amn_tier = n1.selectbox("AMN Tier", ["512", "256", "128", "ensemble"], key="amn_tier", help="AeroMoE_Net network capacity tier (default 512).")
+                    amn_variant = n2.selectbox("AMN Variant", ["swa", "npz", "best"], key="amn_variant", help="Checkpoint variant (default swa).")
+                    smart_step = st.checkbox("Smart Stepping & Continuation", key="smart_step", help="Uncheck to disable smart continuation/envelope stepping (equivalent to --no-smart).")
+                    n3, n4 = st.columns(2)
+                    max_iter = n3.number_input("Max Newton Iter", 20, 500, step=10, key="max_iter")
+                    newton_relax = n4.number_input("Relax (0=Auto)", 0.0, 2.0, step=0.05, format="%.2f", key="newton_relax", help="0.0 uses adaptive Hk/residual relaxation; >0 fixes under-relaxation factor.")
+                    n5, n6 = st.columns(2)
+                    rtol_preset = n5.selectbox("Residual Tol", list(RTOL_PRESETS.keys()), key="rtol_preset")
+                    use_gmres = n6.checkbox("GMRES Fallback", key="use_gmres", help="Allow GMRES linear-solver fallback inside coupled Newton updates.")
 
             # Populate export settings JSON from live state
             live_cfg = build_project_config(dict(st.session_state))
@@ -1455,7 +1687,14 @@ def render_app() -> None:
             "ks": ks_val,
             "xtr_upper": xtr_u,
             "xtr_lower": xtr_l,
-            "max_iter": 150,
+            "max_iter": max_iter,
+            "newton_relax": newton_relax,
+            "rtol_preset": rtol_preset,
+            "use_gmres": use_gmres,
+            "solver_strategy": solver_strategy,
+            "amn_tier": amn_tier,
+            "amn_variant": amn_variant,
+            "smart_step": smart_step,
             "continuation": do_continuation,
             "adapt_cycles": adapt_cycles,
             "alpha_mode": alpha_mode,
@@ -1618,9 +1857,17 @@ def render_app() -> None:
 
         elif st.session_state.last_mode == "sweep" and st.session_state.sweep_df is not None:
             df = st.session_state.sweep_df
-            if "Solver" in df.columns and (df["Solver"] == "AeroMoE").any():
-                nn_count = int((df["Solver"] == "AeroMoE").sum())
-                st.warning(f"⚠️ {nn_count} of {len(df)} sweep point(s) used the AeroMoE neural surrogate fallback where physics IBL diverged.")
+            if "Solver" in df.columns:
+                n_ibl = int((df["Solver"] == "IBL").sum())
+                n_iblnn = int((df["Solver"] == "IBL+NN").sum())
+                n_amn = int((df["Solver"] == "AeroMoE").sum())
+                n_inv = int((df["Solver"] == "Inviscid").sum())
+                st.caption(
+                    f"Solver breakdown ({len(df)} pts): IBL = {n_ibl} | IBL+NN = {n_iblnn} | AeroMoE = {n_amn}"
+                    + (f" | Inviscid = {n_inv}" if n_inv else "")
+                )
+                if n_amn > 0:
+                    st.warning(f"⚠️ {n_amn} of {len(df)} sweep point(s) used the AeroMoE neural surrogate.")
             c1, c2 = st.columns([8, 2])
             run_name = c1.text_input("Name this run to save it:", value=f"Sweep {len(df)} pts", key="sweep_run_name")
             if c2.button("💾 Save to Comparisons", key="save_sweep_btn"):
@@ -1653,6 +1900,9 @@ def render_app() -> None:
                 for name, df in active_runs.items():
                     with st.expander(f"Data: {name}"):
                         st.dataframe(df, width="stretch")
+
+    elif view_mode == "Help & Documentation":
+        _render_help_page()
 
     warmup_numba()
 

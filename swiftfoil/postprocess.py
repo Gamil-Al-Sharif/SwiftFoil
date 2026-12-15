@@ -286,62 +286,6 @@ def get_distributions(M: SwiftFoil):
 # MATPLOTLIB VISUALIZATION ROUTINES
 # ============================================================================
 
-# ============================================================================
-# MATPLOTLIB VISUALIZATION ROUTINES
-# ============================================================================
-
-# def plot_cpplus(ax: plt.Axes, M: SwiftFoil):
-    # chord = M.geom.chord
-    # x = M.foil.x[0, :].copy()
-    # xrng = np.array([-0.1, 1.4]) * chord
-    
-    # # SAFETY FIX: Check if wake was successfully generated
-    # if M.oper.viscous and M.wake.N > 0 and len(M.post.cp) == M.glob.Nsys:
-        # x = np.concatenate((x, M.wake.x[0, :]))
-        # colors = ['red', 'blue', 'black']
-        # for si in range(3):
-            # if si < len(M.vsol.Is) and len(M.vsol.Is[si]) > 0:
-                # Is = M.vsol.Is[si]
-                # ax.plot(x[Is], M.post.cp[Is], '-', color=colors[si], linewidth=2)
-                # ax.plot(x[Is], M.post.cpi[Is], '--', color=colors[si], linewidth=2)
-    # else:
-        # colors = ['red', 'blue']
-        # if len(M.vsol.Is) >= 2:
-            # for si in range(2):
-                # Is = [i for i in M.vsol.Is[si] if i < len(M.post.cp)]
-                # if len(Is) > 0: ax.plot(x[Is], M.post.cp[Is], '-', color=colors[si], linewidth=2)
-        # else: ax.plot(x, M.post.cp, '-', color='blue', linewidth=2)
-
-    # if M.oper.Ma > 0.0 and M.param.cps > (np.min(M.post.cp) - 0.2):
-        # ax.plot([xrng[1], chord], [M.param.cps, M.param.cps], '--', color='black', linewidth=2)
-        # ax.text(0.8 * chord, M.param.cps - 0.1, r'sonic $C_p$', fontsize=18)
-
-    # ax.set_xlim(xrng)
-    # ax.invert_yaxis()
-    # ax.set_ylabel(r'$C_p$', fontsize=18)
-    # ax.tick_params(labelsize=14)
-    # ax.spines['bottom'].set_position('zero')
-    # ax.spines['top'].set_visible(False)
-    # ax.spines['right'].set_visible(False)
-
-    # textstr = '\n'.join((
-        # f'{M.geom.name}',
-        # f'$Ma = {M.oper.Ma:.4f}$',
-        # f'$\\alpha = {M.oper.alpha:.2f}^\\circ$',
-        # f'$C_l = {M.post.cl:.4f}$',
-        # f'$C_m = {M.post.cm:.4f}$',
-        # f'$C_d = {M.post.cd:.6f}$'
-    # ))
-    # ax.text(0.74, 0.97, textstr, transform=ax.transAxes, fontsize=16, verticalalignment='top')
-
-    # if M.oper.viscous:
-        # textstr_visc = '\n'.join((
-            # f'$Re = {M.oper.Re:.1e}$',
-            # f'$C_{{df}} = {M.post.cdf:.5f}$',
-            # f'$C_{{dp}} = {M.post.cdp:.5f}$'
-        # ))
-        # ax.text(0.74, 0.05, textstr_visc, transform=ax.transAxes, fontsize=16, verticalalignment='top')
-
 def plot_airfoil(ax: plt.Axes, M: SwiftFoil):
     chord = M.geom.chord
     xz = M.foil.x.copy()
@@ -569,13 +513,13 @@ def export_results(M: SwiftFoil, filepath: str):
         "Cm": round(M.post.cm, 6),
         "Cdp": round(M.post.cdp, 6) if M.oper.viscous else round(M.post.cdpi, 6),
         "Cdf": round(M.post.cdf, 6) if M.oper.viscous else 0.0,
-        "Xt_upper": round(M.vsol.Xt[1, 1], 5) if M.oper.viscous else 0.0,
-        "Xt_lower": round(M.vsol.Xt[0, 1], 5) if M.oper.viscous else 0.0,
+        "Xt_upper": round(float(getattr(M.post, "xtr_upper", M.vsol.Xt[1, 1])) if getattr(M.post, "is_neural_result", False) else M.vsol.Xt[1, 1], 5) if M.oper.viscous else 0.0,
+        "Xt_lower": round(float(getattr(M.post, "xtr_lower", M.vsol.Xt[0, 1])) if getattr(M.post, "is_neural_result", False) else M.vsol.Xt[0, 1], 5) if M.oper.viscous else 0.0,
         "Converged": M.glob.conv
     }
 
     # 2. Extract and Align Nodal Distributions
-    if M.oper.viscous:
+    if M.oper.viscous and M.wake.N > 0 and M.wake.x.ndim == 2:
         x_dist = np.concatenate((M.foil.x[0, :], M.wake.x[0, :]))
         z_dist = np.concatenate((M.foil.x[1, :], M.wake.x[1, :]))
     else:

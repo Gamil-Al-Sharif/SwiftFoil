@@ -171,17 +171,17 @@ def _get_Hs_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: float,
         dHsinf = 0.015
         Ret, Ret_U = _get_Ret_njit(U, Minf, KTl, Vinf, H0, gam, rho0, mu0, Tsrat)
         
-        Ho = 4.0
-        Ho_U = np.zeros(4)
-        if Ret > 400.0:
-            Ho = 3.0 + 400.0 / Ret
-            Ho_U = -400.0 / Ret**2 * Ret_U
-            
-        Reb = Ret
-        Reb_U = Ret_U.copy()
-        if Ret < 200.0:
-            Reb = 200.0
-            Reb_U = np.zeros(4)
+        diff_400 = Ret - 400.0
+        sq_400 = np.sqrt(diff_400 * diff_400 + 100.0)  # smooth C^inf floor at Ret=400 (eps=10)
+        Ret400 = 0.5 * (Ret + 400.0 + sq_400)
+        Ret400_U = 0.5 * (1.0 + diff_400 / sq_400) * Ret_U
+        Ho = 3.0 + 400.0 / Ret400
+        Ho_U = (-400.0 / (Ret400 * Ret400)) * Ret400_U
+
+        diff_200 = Ret - 200.0
+        sq_200 = np.sqrt(diff_200 * diff_200 + 25.0)  # smooth C^inf floor at Ret=200 (eps=5)
+        Reb = 0.5 * (Ret + 200.0 + sq_200)
+        Reb_U = 0.5 * (1.0 + diff_200 / sq_200) * Ret_U
             
         if Hk < Ho:  # Attached branch
             Hr = (Ho - Hk) / (Ho - 1.0)
@@ -322,12 +322,20 @@ def _get_Us_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: float,
     Us_U = 0.5 * Hs_U * (1.0 - bi * (Hk - 1.0) / H) + 0.5 * Hs * (-bi * Hk_U / H + bi * (Hk - 1.0) / H**2 * H_U)
     
     if not wake:
-        if Us > 0.99995:
-            Us = 0.99995
-            Us_U = np.zeros(4)
-        elif Us > 0.95:
-            Us = 0.98
-            Us_U = np.zeros(4)
+        # C^inf smooth asymptotic cap at u_cap=0.995 (identity to <1e-6 for Us <= 0.90)
+        u_cap = 0.995
+        s_us = 0.010
+        z = (u_cap - Us) / s_us
+        if z > 30.0:
+            emz = np.exp(-z) if z < 700.0 else 0.0
+            sp = z + np.log1p(emz)
+            dUs_dUraw = 1.0 / (1.0 + emz)
+        else:
+            ez = np.exp(z)
+            sp = np.log1p(ez)
+            dUs_dUraw = ez / (1.0 + ez)
+        Us = u_cap - s_us * sp
+        Us_U = dUs_dUraw * Us_U
 
     return Us, Us_U
 
@@ -353,11 +361,12 @@ def _get_cteq_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: floa
         if Hk < 1.05:
             Hk = 1.05
             Hk_U = np.zeros(4)
-        Hkc = Hk - 1.0 - C / Ret
-        Hkc_U = Hk_U + C / Ret**2 * Ret_U
-        if Hkc < 0.01:
-            Hkc = 0.01
-            Hkc_U = np.zeros(4)
+        Hkc_raw = Hk - 1.0 - C / Ret
+        Hkc_raw_U = Hk_U + C / Ret**2 * Ret_U
+        diff_hkc = Hkc_raw - 0.01
+        sq_hkc = np.sqrt(diff_hkc * diff_hkc + 4.0e-6)  # smooth C^inf floor at 0.01 (eps=0.002)
+        Hkc = 0.5 * (Hkc_raw + 0.01 + sq_hkc)
+        Hkc_U = 0.5 * (1.0 + diff_hkc / sq_hkc) * Hkc_raw_U
 
     num = CC * Hs * (Hk - 1.0) * Hkc**2
     num_U = CC * (Hs_U * (Hk - 1.0) * Hkc**2 + Hs * Hk_U * Hkc**2 + Hs * (Hk - 1.0) * 2.0 * Hkc * Hkc_U)
@@ -431,13 +440,18 @@ def _get_upw_njit(U1: np.ndarray, U2: np.ndarray, Minf: float, KTl: float, Vinf:
         C = 1.0
         C_U2 = np.zeros(4)
     else:
-        if Hk2 > 2.8:
-            # Adaptive upwinding: ramp up C sharply at separation (Hk > 2.8)
-            C = 5.0 + 15.0 * (Hk2 - 2.8)
-            C_U2 = 15.0 * Hk2_U2
+        # C^inf smooth softplus ramp replacing the hard Hk2 > 2.8 slope kink
+        z = (Hk2 - 2.8) / 0.20
+        if z > 30.0:
+            emz = np.exp(-z) if z < 700.0 else 0.0
+            sp = z + np.log1p(emz)
+            sig = 1.0 / (1.0 + emz)
         else:
-            C = 5.0
-            C_U2 = np.zeros(4)
+            ez = np.exp(z)
+            sp = np.log1p(ez)
+            sig = ez / (1.0 + ez)
+        C = 5.0 + 15.0 * 0.20 * sp
+        C_U2 = (15.0 * sig) * Hk2_U2
             
     Huc = C * Hut / Hk2**2
     
@@ -541,7 +555,7 @@ def _get_damp_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: floa
         da_U = 0.028 * Hk_U - 0.0345 * ex_U
         
         af = -0.05 + 2.7 * Hmi - 5.5 * Hmi**2 + 3.0 * Hmi**3 + 0.1 * np.exp(-20.0 * Hmi)
-        af_U = (2.7 - 11.0 * Hmi + 9.0 * Hmi**2 - 1.0 * np.exp(-20.0 * Hmi)) * Hmi_U
+        af_U = (2.7 - 11.0 * Hmi + 9.0 * Hmi**2 - 2.0 * np.exp(-20.0 * Hmi)) * Hmi_U
         
         damp = rf * af * da / th
         damp_U = (rf_U * af * da + rf * af_U * da + rf * af * da_U) / th - damp / th * np.array([1.0, 0.0, 0.0, 0.0])
@@ -550,8 +564,17 @@ def _get_damp_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: floa
     nx = Cea * (U[2] - ncrit)
     nx_U = np.array([0.0, 0.0, Cea, 0.0])
     
-    eex = 1.0 + np.tanh(nx)
-    eex_U = (1.0 - np.tanh(nx)**2) * nx_U
+    # Exact cancellation-free 1 + tanh(nx) = 2 / (1 + exp(-2*nx)) and sech^2(nx)
+    if nx < 0.0:
+        ez = np.exp(2.0 * nx)
+        inv = 1.0 / (1.0 + ez)
+        eex = 2.0 * ez * inv
+        eex_U = 4.0 * ez * (inv * inv) * nx_U
+    else:
+        em = np.exp(-2.0 * nx)
+        inv = 1.0 / (1.0 + em)
+        eex = 2.0 * inv
+        eex_U = 4.0 * em * (inv * inv) * nx_U
     
     ed = eex * 0.001 / th
     ed_U = eex_U * 0.001 / th - ed / th * np.array([1.0, 0.0, 0.0, 0.0])

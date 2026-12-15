@@ -201,3 +201,158 @@ def test_aeromoe_out_of_domain_gate(make_foil):
     assert foil._apply_pure_neural_fallback(-15.0) is False
     assert is_neural_domain(3e6, 0.0)
 
+
+def test_run_alpha_sweep_no_stale_neural_xtr_leak(make_foil):
+    """Physics points following a neural fallback in run_alpha_sweep must use vsol.Xt, not stale post.xtr_*."""
+    foil = make_foil("8412", Re=3e6, Ma=0.0, alpha=-15.0)
+    results = foil.run_alpha_sweep([-15.0, 0.001], verify=False, verbose=False)
+
+    assert len(results) == 2
+    assert results[0]["source"] == "neural"
+    assert results[1]["source"] == "physics"
+    # Verify physics point did not inherit neural transition (which sits near 0.98/0.02 at -15 deg)
+    assert results[1]["xtr_upper"] == pytest.approx(float(foil.vsol.Xt[1, 1]), abs=1e-12)
+    assert results[1]["xtr_lower"] == pytest.approx(float(foil.vsol.Xt[0, 1]), abs=1e-12)
+    assert abs(results[1]["xtr_upper"] - results[0]["xtr_upper"]) > 0.1
+
+
+def test_pure_neural_fallback_populates_nodal_distributions_ch_plot_export(make_foil, tmp_path):
+    """Pure neural fallback must populate finite nodal distributions, hinge moment Ch, plot_results, and export."""
+    import json
+    import matplotlib
+    matplotlib.use("Agg")
+    from swiftfoil.neural_init import run_neural_inference
+    from swiftfoil.postprocess import plot_results
+
+    foil = make_foil("0012", Re=1e6, Ma=0.0, alpha=-15.0)
+    foil.geom_flap(np.array([0.75, 0.0]), 5.0)
+
+    nres = run_neural_inference(
+        -15.0, 1e6, 0.0, 9.0, 1.0, 1.0, foil.foil.x[0, :], foil.foil.x[1, :], force_fallback=True
+    )
+    assert nres is not None
+    for key in ("cp_up", "cp_lo", "cf_up", "cf_lo", "Ch"):
+        assert key in nres
+
+    assert foil._apply_pure_neural_fallback(-15.0)
+    assert foil.post.is_neural_result
+    N = foil.foil.N
+    for attr in ("cp", "cpi", "cf", "th", "ds", "ue", "uei", "Hk", "Ret", "sa"):
+        arr = getattr(foil.post, attr)
+        assert len(arr) == N
+        assert np.all(np.isfinite(arr))
+    assert np.all(foil.post.th > 0.0)
+    assert np.all(foil.post.ds >= foil.post.th)
+    assert np.all(foil.post.Hk >= 1.02 - 1e-12)
+    assert abs(foil.post.ch) > 1e-4
+
+    plot_path = tmp_path / "neural_fallback.png"
+    foil.post.rfile = str(plot_path)
+    plot_results(foil)
+    assert plot_path.exists()
+
+    json_path = tmp_path / "neural_fallback.json"
+    foil.export_results(str(json_path))
+    exported = json.loads(json_path.read_text())
+    assert exported["globals"]["Cd"] > 0.0
+    assert len(exported["distributions"]["Cp"]) >= N
+
+
+def test_update_state_compressible_mach2_parity(make_foil):
+    """update_state compressible Hk clamp must use exact Karman-Tsien Mach^2 rather than KTl*(u/Vinf)^2."""
+    from swiftfoil.boundary_layer import _get_Hk_njit
+    from swiftfoil.viscous import update_state
+
+    foil = make_foil("0012", Re=1e6, Ma=0.60, alpha=0.001)
+    foil.solve()
+    assert foil.glob.conv
+
+    j = foil.vsol.Is[1][len(foil.vsol.Is[1]) // 2]
+    foil.glob.dU = np.zeros_like(foil.glob.U)
+    foil.glob.dalpha = 0.0
+    foil.glob.U[3, j] = 1.4 * foil.param.Vinf
+    # At Ma=0.60, u/Vinf=1.4 -> exact M2~1.024 -> Hk~0.99 (<1.02), whereas buggy M2=0.218 -> Hk~1.30
+    foil.glob.U[1, j] = 1.40 * foil.glob.U[0, j]
+    orig_ds = float(foil.glob.U[1, j])
+
+    update_state(foil)
+    hk_after, _ = _get_Hk_njit(
+        foil.glob.U[:, j], foil.param.Minf, foil.param.KTl, foil.param.Vinf, foil.param.H0, foil.param.gam
+    )
+    assert foil.glob.U[1, j] > orig_ds
+    assert hk_after >= 1.02 - 1e-6
+
+
+def test_neural_init_missing_engine_graceful_ibl_fallback(make_foil, monkeypatch, tmp_path):
+    """Missing AeroMoE_Net engine must leave is_neural_domain=False without crashing pure IBL solves."""
+    from swiftfoil import neural_init
+
+    assert "is_neural_domain" in neural_init.__all__
+    _, _, avail, _, _, _ = neural_init._load_aeromoe_engine([tmp_path])
+    assert avail is False
+
+    foil = make_foil("0012", Re=1e6, Ma=0.0, alpha=2.0)
+    monkeypatch.setattr(neural_init, "_AEROMOE_AVAILABLE", False)
+    assert neural_init.is_neural_domain(1e6, 0.0) is False
+    assert (
+        neural_init.run_neural_inference(
+            2.0, 1e6, 0.0, 9.0, 1.0, 1.0, foil.foil.x[0, :], foil.foil.x[1, :], force_fallback=True
+        )
+        is None
+    )
+    foil.solve()
+    assert foil.glob.conv and not foil.post.is_neural_result
+    assert foil.post.solver_source == "IBL"
+
+
+def test_build_neural_ue_vector_masks_pre_le_wraparound(make_foil):
+    """_build_neural_ue_vector must preserve inviscid ue on pre-LE wraparound stations."""
+    from swiftfoil.inviscid import build_wake, get_ueinv, identify_surfaces, solve_inviscid, stagpoint_find
+    from swiftfoil.neural_init import _build_neural_ue_vector
+
+    foil = make_foil("0012", Re=1e6, Ma=0.0, alpha=10.0)
+    solve_inviscid(foil)
+    foil.oper.viscous = True
+    build_wake(foil)
+    stagpoint_find(foil)
+    identify_surfaces(foil)
+    ueinv = get_ueinv(foil)
+
+    Is_up = foil.vsol.Is[1]
+    le_idx = int(np.argmin(foil.foil.x[0, Is_up]))
+    assert le_idx > 0  # Stagnation sits on lower surface so Is[1] wraps past LE
+
+    const_interp = [(lambda xs: np.full_like(xs, 3.0),) * 3, (lambda xs: np.full_like(xs, 3.0),) * 3]
+    ue_nn = _build_neural_ue_vector(foil, const_interp, foil.foil.N + foil.wake.N, ueinv, 1.0)
+    pre_le = Is_up[:le_idx]
+    post_le = Is_up[le_idx:]
+    assert np.allclose(ue_nn[pre_le], np.maximum(np.abs(ueinv[pre_le]), 1e-3))
+    assert np.allclose(ue_nn[post_le], 3.0)
+
+
+def test_aeromoe_models_dir_precedence_and_cm_le_offset_sign():
+    """Engine must prefer package-adjacent Models dir and apply +x_le/+y_le in quarter-chord Cm shift."""
+    from pathlib import Path
+    from swiftfoil import neural_init
+
+    eng = neural_init._aeromoe_mod
+    assert Path(eng.DEFAULT_MODELS_DIR).resolve() == neural_init.MODELS_DIR.resolve()
+
+    predictor = neural_init._get_predictor()
+    dna0 = eng.extract_airfoil_dna(naca="2412")
+    dna0["rot_ang_deg"] = 0.25
+    dna0["scale_fac"] = 1.0
+    dna0["has_flap"] = True
+    dna0["x_le"] = 0.0
+    dna0["y_le"] = 0.0
+
+    dna_shift = dict(dna0)
+    dna_shift["x_le"] = 0.40
+    dna_shift["y_le"] = 0.15
+
+    r0 = predictor.solve(alpha=4.0, Re=1e6, Mach=0.0, dna=dna0)
+    rs = predictor.solve(alpha=4.0, Re=1e6, Mach=0.0, dna=dna_shift)
+    # Since Cm_ref = Cm_qc - Cl * dx + Cd * dy, increasing x_le by +0.40 and y_le by +0.15 shifts Cm by (-Cl*0.40 + Cd*0.15)
+    expected_dcm = -float(r0["Cl"][0]) * 0.40 + float(r0["Cd"][0]) * 0.15
+    assert float(rs["Cm"][0] - r0["Cm"][0]) == pytest.approx(expected_dcm, abs=1e-5)
+

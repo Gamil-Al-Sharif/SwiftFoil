@@ -15,7 +15,7 @@ from numba import njit
 from .utils import cosd, sind, norm2, atan2
 from typing import Tuple, List, Any,Dict
 
-# =======================================,,Dict=====================================
+# ============================================================================
 # 1. CST (CLASS SHAPE TRANSFORMATION) MATH ENGINE 
 # ============================================================================
 
@@ -203,68 +203,6 @@ def set_coords(M, X: np.ndarray):
     M.geom.npoint = len(x_final)
     M.geom.xpoint = np.vstack((x_final, y_final))
     M.geom.chord = 1.0
-
-# def set_coords(M, X: np.ndarray):
-    # if X.shape[0] > X.shape[1]: X = X.transpose()
-    # x_min, x_max = np.min(X[0, :]), np.max(X[0, :])
-    # X[0, :] = (X[0, :] - x_min) / (x_max - x_min)
-    # X[1, :] = X[1, :] / (x_max - x_min)
-
-    # dx = np.diff(X[0, :])
-    # jumps = np.where(dx < -0.4)[0]
-    # if len(jumps) == 1:
-        # split = jumps[0] + 1
-        # part1, part2 = X[:, :split], X[:, split:]
-    # else:
-        # le_idx = np.argmin(X[0, :])
-        # part1, part2 = X[:, :le_idx+1], X[:, le_idx:]
-
-    # if part1[0, 0] > part1[0, -1]: part1 = np.fliplr(part1)
-    # if part2[0, 0] > part2[0, -1]: part2 = np.fliplr(part2)
-
-    # def clean_surface(p):
-        # x, y = p[0, :], p[1, :]
-        # xc, yc = [x[0]], [y[0]]
-        # max_x = x[0]
-        # for i in range(1, len(x)):
-            # dist = np.sqrt((x[i] - xc[-1])**2 + (y[i] - yc[-1])**2)
-            # if dist > 1e-5 and x[i] >= max_x - 1e-4:
-                # xc.append(x[i]); yc.append(y[i]); max_x = max(max_x, x[i])
-        # return np.array(xc), np.array(yc)
-
-    # x1, y1 = clean_surface(part1)
-    # x2, y2 = clean_surface(part2)
-    # if np.mean(y1) > np.mean(y2): xu, yu, xl, yl = x1, y1, x2, y2
-    # else: xu, yu, xl, yl = x2, y2, x1, y1
-
-    # gap = yu[-1] - yl[-1]
-    # min_gap = 0.002
-    # if gap < min_gap:
-        # diff = (min_gap - gap) / 2.0
-        # for i in range(len(xu)):
-            # if xu[i] > 0.7:
-                # blend = (xu[i] - 0.7) / 0.3
-                # yu[i] += diff * (3.0 * blend**2 - 2.0 * blend**3)
-        # for i in range(len(xl)):
-            # if xl[i] > 0.7:
-                # blend = (xl[i] - 0.7) / 0.3
-                # yl[i] -= diff * (3.0 * blend**2 - 2.0 * blend**3)
-
-    # # Re-interpolate onto perfect cosine grid to destroy all jagged edges
-    # beta = np.linspace(0, np.pi, 200)
-    # x_clean = 0.5 * (1.0 - np.cos(beta))
-    # yu_clean = PchipInterpolator(xu, yu, extrapolate=False)(x_clean)
-    # yl_clean = PchipInterpolator(xl, yl, extrapolate=False)(x_clean)
-    # yu_clean[np.isnan(yu_clean)] = 0.0
-    # yl_clean[np.isnan(yl_clean)] = 0.0
-
-    # x_final = np.concatenate((x_clean[::-1], x_clean[1:]))
-    # y_final = np.concatenate((yl_clean[::-1], yu_clean[1:]))
-    # te_x = max(x_final[0], x_final[-1])
-    # x_final[0] = x_final[-1] = te_x
-    # M.geom.npoint = len(x_final)
-    # M.geom.xpoint = np.vstack((x_final, y_final))
-    # M.geom.chord = 1.0
 
 
 def naca_points(M, digits: str):

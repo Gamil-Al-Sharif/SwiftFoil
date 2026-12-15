@@ -210,6 +210,10 @@ def test_app_config_clamping_and_infeasible_cl():
             "xtr_u": -0.3,
             "xtr_l": 1.8,
             "adapt_cycles": 99,
+            "solver_strategy": "Invalid Strategy",
+            "amn_tier": "999",
+            "max_iter": 9999,
+            "newton_relax": 9.0,
             "cst_u": [2.0, -1.0, 0.2, 0.1],
             "cst_l": [0.4, -2.0, -0.2, -0.1],
         },
@@ -221,3 +225,7 @@ def test_app_config_clamping_and_infeasible_cl():
     assert at.session_state["re_val"] == pytest.approx(1.0e3)
     assert at.session_state["xtr_u"] == pytest.approx(0.0)
     assert at.session_state["xtr_l"] == pytest.approx(1.0)
+    assert at.session_state["max_iter"] == 500
+    assert at.session_state["newton_relax"] == pytest.approx(2.0)
+    assert at.session_state["solver_strategy"] == sf_app.SOLVER_STRATEGIES[0]
+    assert at.session_state["amn_tier"] == "512"

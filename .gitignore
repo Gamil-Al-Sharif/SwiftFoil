@@ -19,3 +19,9 @@ htmlcov/
 *.egg-info/
 build/
 dist/
+
+# Large local datasets, reference PDFs, and external XFOIL binary
+/work_data/*.npz
+/*.pdf
+/xfoil.exe
+
