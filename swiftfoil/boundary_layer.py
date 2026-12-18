@@ -1,13 +1,26 @@
 """
-boundary_layer.py: Interactive Boundary Layer (IBL) correlations and analytical Jacobians.
-Contains all empirical relations for momentum thickness, displacement thickness, 
-skin friction, shape parameters, and amplification rates.
+==============================================================================
+FILE: boundary_layer.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+Based on mfoil.py (v 2023-06-28) by Krzysztof J. Fidkowski (MIT License)
+Reference: https://websites.umich.edu/~kfid/codes.html
+==============================================================================
+DESCRIPTION:
+    Interactive Boundary Layer (IBL) correlations and analytical Jacobians.
+    Contains all empirical relations for momentum thickness, displacement thickness,
+    skin friction, shape parameters, and amplification rates.
 
-Fully optimized using Numba Just-In-Time (JIT) compilation for extreme speed,
-while maintaining 100% mathematical exactness and analytic derivative parity 
-with the original formulation. No simplifications or approximations are used.
+    Fully optimized using Numba Just-In-Time (JIT) compilation for extreme speed,
+    while maintaining 100% mathematical exactness and analytic derivative parity
+    with the original formulation. No simplifications or approximations are used.
+==============================================================================
 """
-
 import numpy as np
 from numba import njit
 from typing import Tuple

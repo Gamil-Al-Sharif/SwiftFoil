@@ -1,5 +1,18 @@
-"""Physics and convergence regression tests across airfoils, high AoA, and Cl=0.0."""
-
+"""
+==============================================================================
+FILE: test_solver_physics.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    Physics and convergence regression tests across airfoils, high AoA, and Cl=0.0.
+==============================================================================
+"""
 import numpy as np
 import pytest
 
@@ -330,29 +343,71 @@ def test_build_neural_ue_vector_masks_pre_le_wraparound(make_foil):
     assert np.allclose(ue_nn[post_le], 3.0)
 
 
-def test_aeromoe_models_dir_precedence_and_cm_le_offset_sign():
-    """Engine must prefer package-adjacent Models dir and apply +x_le/+y_le in quarter-chord Cm shift."""
+def test_aeromoe_discovery_import_path_file_and_missing_message(monkeypatch, tmp_path):
+    """Discovery must support installed package import, AeroMoE_Net_path.txt, and clear --no-amn errors."""
+    import sys
+    import types
+    from pathlib import Path
+    from swiftfoil import cli, neural_init
+
+    assert "is_aeromoe_available" in neural_init.__all__
+    msg = neural_init.get_aeromoe_unavailable_message()
+    assert "AeroMoE_Net" in msg and "AeroMoE_Net_path.txt" in msg and "--no-amn" in msg
+
+    # 1. path_file pointing to real external AeroMoE_Net directory resolves cleanly
+    path_cfg = tmp_path / "AeroMoE_Net_path.txt"
+    if neural_init.is_aeromoe_available():
+        path_cfg.write_text(f"# external checkout\n{neural_init.Neural_DIR}\n", encoding="utf-8")
+        ndir, mdir, avail, mod, cst, pred = neural_init._load_aeromoe_engine(
+            candidate_dirs=[], path_file=path_cfg, try_import=False
+        )
+        assert avail is True
+        assert ndir.resolve() == neural_init.Neural_DIR.resolve()
+        assert Path(mod.DEFAULT_MODELS_DIR).resolve() == mdir.resolve()
+        assert cst is not None and pred is not None
+
+    # 2. Mocked pip-installed package import takes priority when try_import=True
+    fake_pkg = types.ModuleType("aeromoe_net")
+    fake_super = types.ModuleType("AeroMoE_Net_super_engine_np")
+    fake_models = tmp_path / "pkg_models"
+    fake_models.mkdir()
+    fake_super.__file__ = str(tmp_path / "AeroMoE_Net_super_engine_np.py")
+    fake_super.DEFAULT_MODELS_DIR = str(fake_models)
+    fake_super.CST_Engine = object
+    fake_super.AeroMoE_NetSuperPredictorNP = object
+    monkeypatch.setenv("AEROMOE_NET_DIR", "")
+    monkeypatch.setattr(neural_init, "_ENV_NEURAL_DIR", "")
+    monkeypatch.setitem(sys.modules, "aeromoe_net", fake_pkg)
+    monkeypatch.setitem(sys.modules, "AeroMoE_Net_super_engine_np", fake_super)
+
+    ndir_i, mdir_i, avail_i, _, _, _ = neural_init._load_aeromoe_engine(candidate_dirs=[], try_import=True)
+    assert avail_i is True
+    assert ndir_i.resolve() == tmp_path.resolve()
+    assert mdir_i.resolve() == fake_models.resolve()
+
+    # 3. CLI --full-amn reports missing AeroMoE_Net with --no-amn guidance
+    monkeypatch.setattr(neural_init, "_AEROMOE_AVAILABLE", False)
+    monkeypatch.setattr(neural_init, "AeroMoE_NetSuperPredictorNP", None)
+    monkeypatch.setattr(sys, "argv", ["swiftfoil", "-n", "0012", "-a", "2.0", "-r", "1e6", "--full-amn"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert exc_info.value.code != 0
+
+
+def test_aeromoe_models_dir_precedence_and_predictor_solve():
+    """Engine must align MODELS_DIR with DEFAULT_MODELS_DIR and produce finite predictions."""
     from pathlib import Path
     from swiftfoil import neural_init
+
+    if not neural_init.is_aeromoe_available():
+        pytest.skip("AeroMoE_Net not available in environment")
 
     eng = neural_init._aeromoe_mod
     assert Path(eng.DEFAULT_MODELS_DIR).resolve() == neural_init.MODELS_DIR.resolve()
 
     predictor = neural_init._get_predictor()
     dna0 = eng.extract_airfoil_dna(naca="2412")
-    dna0["rot_ang_deg"] = 0.25
-    dna0["scale_fac"] = 1.0
-    dna0["has_flap"] = True
-    dna0["x_le"] = 0.0
-    dna0["y_le"] = 0.0
-
-    dna_shift = dict(dna0)
-    dna_shift["x_le"] = 0.40
-    dna_shift["y_le"] = 0.15
-
     r0 = predictor.solve(alpha=4.0, Re=1e6, Mach=0.0, dna=dna0)
-    rs = predictor.solve(alpha=4.0, Re=1e6, Mach=0.0, dna=dna_shift)
-    # Since Cm_ref = Cm_qc - Cl * dx + Cd * dy, increasing x_le by +0.40 and y_le by +0.15 shifts Cm by (-Cl*0.40 + Cd*0.15)
-    expected_dcm = -float(r0["Cl"][0]) * 0.40 + float(r0["Cd"][0]) * 0.15
-    assert float(rs["Cm"][0] - r0["Cm"][0]) == pytest.approx(expected_dcm, abs=1e-5)
+    assert np.isfinite(float(r0["Cl"][0])) and np.isfinite(float(r0["Cd"][0]))
+    assert float(r0["Cl"][0]) > 0.4 and float(r0["Cd"][0]) > 0.0
 

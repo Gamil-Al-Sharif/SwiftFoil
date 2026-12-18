@@ -1,5 +1,18 @@
-"""CLI integration tests covering sweeps, Ncrit banner sync, geometry modes, and exports."""
-
+"""
+==============================================================================
+FILE: test_cli_workflows.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    CLI integration tests covering sweeps, Ncrit banner sync, geometry modes, and exports.
+==============================================================================
+"""
 import csv
 import json
 import subprocess
@@ -222,7 +235,7 @@ def test_cli_no_smart_no_amn_and_full_amn_modes():
     assert p_full_a.stdout.count("AeroMoE") >= 3
 
     p_full_cl = _run_cli("-n", "8412", "--cseq", "0", "1", "0.5", "-r", "3e6", "--full-amn")
-    assert all(tok in p_full_cl.stdout for tok in ("0.0000", "0.500", "1.0000"))
+    assert all(tok in p_full_cl.stdout for tok in ("0.000", "0.500", "1.000"))
     assert p_full_cl.stdout.count("AeroMoE") >= 3
 
     # CLI rejects mutually exclusive --no-amn + --full-amn

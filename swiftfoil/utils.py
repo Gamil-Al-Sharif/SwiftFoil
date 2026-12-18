@@ -1,9 +1,22 @@
 """
-utils.py: Helper mathematical functions and utilities for SwiftFoil.
-Features Numba Just-In-Time (JIT) compilation for extreme performance
-on frequently called mathematical operations.
+==============================================================================
+FILE: utils.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+Based on mfoil.py (v 2023-06-28) by Krzysztof J. Fidkowski (MIT License)
+Reference: https://websites.umich.edu/~kfid/codes.html
+==============================================================================
+DESCRIPTION:
+    Helper mathematical functions and utilities for SwiftFoil.
+    Features Numba Just-In-Time (JIT) compilation for extreme performance
+    on frequently called mathematical operations.
+==============================================================================
 """
-
 import numpy as np
 from numba import njit
 

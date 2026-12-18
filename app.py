@@ -1,29 +1,30 @@
 """
-================================================================================
+==============================================================================
 FILE: app.py
-PROJECT: SwiftFoil
-================================================================================
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    The Interactive Web Dashboard for SwiftFoil.
 
-The Interactive Web Dashboard for SwiftFoil.
-
-Features Included:
-  - Dynamic Geometry Generation (NACA 4/5-digit, CST Weights, Custom .dat files)
-  - Trailing Edge Flap Kinematics & Curvature/Cp Adaptive Mesh Refinement
-  - Viscous & Inviscid Solvers with e^N + Environmental Tu/ks Transition Sync
-  - Automated Parametric Sweeps (Alpha, Cl, Mach, Reynolds) with BL Continuation
-  - Unified Solver & AeroMoE_Net Controls (Auto Hybrid, No-Fallback, Pure IBL, Full AeroMoE,
+    Features Included:
+    - Dynamic Geometry Generation (NACA 4/5-digit, CST Weights, Custom .dat files)
+    - Trailing Edge Flap Kinematics & Curvature/Cp Adaptive Mesh Refinement
+    - Viscous & Inviscid Solvers with e^N + Environmental Tu/ks Transition Sync
+    - Automated Parametric Sweeps (Alpha, Cl, Mach, Reynolds) with BL Continuation
+    - Unified Solver & AeroMoE_Net Controls (Auto Hybrid, No-Fallback, Pure IBL, Full AeroMoE,
     Model Tier/Variant selection, Smart Stepping, and Newton Tuning)
-  - Cl = 0.0 Stabilization & Transparent Solver Attribution (IBL / IBL+NN / AeroMoE)
-  - Interactive Plotly Charts (Pressure, Boundary Layer, Drag Polars, 3D Wing)
-  - PROFOIL-style Geometric Diagnostics, Biot-Savart Flow Probe, & Built-in Help Guide
-  - Multi-Airfoil Comparison Mode, Real Project State Save/Load, & Data Export
-
-Developer: Eng. Gamil Abdullah Al-Sharif
-Contact: mely104haja@gmail.com
-Version: 1.3.0
-================================================================================
+    - Cl = 0.0 Stabilization & Transparent Solver Attribution (IBL / IBL+NN / AeroMoE)
+    - Interactive Plotly Charts (Pressure, Boundary Layer, Drag Polars, 3D Wing)
+    - PROFOIL-style Geometric Diagnostics, Biot-Savart Flow Probe, & Built-in Help Guide
+    - Multi-Airfoil Comparison Mode, Real Project State Save/Load, & Data Export
+==============================================================================
 """
-
 from __future__ import annotations
 
 import base64
@@ -1742,6 +1743,21 @@ def render_app() -> None:
                         )
 
                 with st.expander("🔧 Solver & AeroMoE Controls", expanded=False):
+                    try:
+                        from swiftfoil.neural_init import (
+                            get_aeromoe_unavailable_message as _amn_missing_msg,
+                            is_aeromoe_available as _amn_available,
+                        )
+                        _has_amn = _amn_available()
+                    except Exception:
+                        _has_amn = False
+                        _amn_missing_msg = lambda: (
+                            "AeroMoE_Net was not found (checked Python package import and "
+                            "AeroMoE_Net_path.txt). Install AeroMoE_Net, set AeroMoE_Net_path.txt, "
+                            "or select Strict Pure IBL (--no-amn)."
+                        )
+                    if not _has_amn:
+                        st.warning(_amn_missing_msg())
                     solver_strategy = st.selectbox(
                         "Solver Strategy",
                         list(SOLVER_STRATEGIES),
@@ -1782,6 +1798,9 @@ def render_app() -> None:
                 st.stop()
         elif geom_source == "Upload Coordinates (.dat)" and coords_array is None:
             st.error("Please upload a valid airfoil coordinate file (.dat/.txt) before executing.")
+            st.stop()
+        if viscous and solver_strategy == "Full AeroMoE Surrogate (Fast)" and not _has_amn:
+            st.error(_amn_missing_msg())
             st.stop()
 
         params = {

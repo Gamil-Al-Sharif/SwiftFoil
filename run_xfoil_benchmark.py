@@ -1,4 +1,20 @@
-"""Comprehensive wide-parameter benchmark comparing XFOIL 6.99 (xfoil.exe) vs SwiftFoil."""
+"""
+==============================================================================
+FILE: run_xfoil_benchmark.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    Comprehensive wide-parameter benchmark comparing XFOIL 6.99 (xfoil.exe) vs
+    SwiftFoil across airfoil families, Reynolds/Mach sweeps, transition modes,
+    target-Cl mode, inviscid parity, and nodal boundary-layer distributions.
+==============================================================================
+"""
 
 from __future__ import annotations
 
@@ -19,19 +35,19 @@ import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import numpy as np
 
-from swiftfoil.cli import _preseed_neural_polar, _retry_with_neural_init
+from swiftfoil.cli import _preseed_neural_polar, _solve_sweep_point
 from swiftfoil.core import SwiftFoil, compute_effective_ncrit
 from swiftfoil.geometry import analyze_geometry
-from swiftfoil.neural_init import run_neural_inference
 
 
-REPO_ROOT = Path(r"c:\Users\gamee\Documents\Antigravity\SwiftFoil")
-XFOIL_EXE = str(REPO_ROOT / "xfoil.exe")
+REPO_ROOT = Path(__file__).resolve().parent
+XFOIL_EXE = (
+    str(REPO_ROOT / "xfoil.exe")
+    if (REPO_ROOT / "xfoil.exe").exists()
+    else (shutil.which("xfoil") or "xfoil")
+)
 PLOTS_DIR = REPO_ROOT / "comparison_plots"
 REPORT_PATH = REPO_ROOT / "XFOIL_COMPARISON.md"
-SCRATCH_DIR = Path(
-    r"C:\Users\gamee\.gemini\antigravity\brain\be54caf1-56b5-4145-ab49-1105a0fc1841\scratch"
-)
 RESULTS_JSON = REPO_ROOT / "xfoil_benchmark_results.json"
 
 
@@ -363,93 +379,71 @@ def run_swiftfoil_polar(
         prev_physics_conv = False
 
         for i, val in enumerate(branch):
-            M.oper.initbl = (i == 0) or (not prev_physics_conv)
-            M.oper.redowake = not M.oper.initbl
-            M.glob.conv = False
+            run_a = float(val) if mode == "alpha" else None
+            run_c = float(val) if mode == "cl" else None
+            res, prev_physics_conv = _solve_sweep_point(
+                M,
+                val=float(val),
+                sweep_mode=mode,
+                run_a=run_a,
+                run_c=run_c,
+                run_r=float(Re),
+                run_m=float(Mach),
+                visc_flag=viscous,
+                nres=nres,
+                idx=i,
+                prev_physics=prev_physics_conv,
+                no_smart=False,
+            )
+            if res is None:
+                continue
 
-            if mode == "cl":
-                run_c = 0.0001 if val == 0.0 else float(val)
-                if M.oper.initbl and nres is not None and "target_alphas" in nres:
-                    M.oper.alpha = float(nres["target_alphas"][i])
-                M.setoper(cl=run_c, Re=Re, Ma=Mach, visc=viscous)
-            else:
-                run_a = 0.001 if val == 0.0 else float(val)
-                M.setoper(alpha=run_a, Re=Re, Ma=Mach, visc=viscous)
-
-            try:
-                M.solve(smart_step=False)
-            except Exception:
-                M.glob.conv = False
-
-            if not M.glob.conv and viscous and nres is not None:
-                _retry_with_neural_init(M, mode, nres, i)
-
-            if not M.glob.conv and viscous:
-                try:
-                    M.solve(smart_step=True)
-                except Exception:
-                    M.glob.conv = False
-
-            is_neural = bool(getattr(M.post, "is_neural_result", False))
-            is_valid = bool(M.glob.conv) and (not is_neural)
-            if is_valid and mode == "alpha" and abs(M.oper.alpha - (0.001 if val == 0.0 else val)) > 0.1:
+            is_neural = res.get("solver") == "AeroMoE"
+            is_valid = not is_neural
+            if is_valid and mode == "alpha" and abs(float(res["alpha"]) - (0.001 if val == 0.0 else val)) > 0.1:
                 is_valid = False
-            if is_valid and mode == "cl" and abs(M.post.cl - (0.0001 if val == 0.0 else val)) > 0.01:
+                prev_physics_conv = False
+                continue
+            if is_valid and mode == "cl" and abs(float(res["cl"]) - (0.0001 if val == 0.0 else val)) > 0.01:
                 is_valid = False
+                prev_physics_conv = False
+                continue
 
-            if not (is_valid or (M.glob.conv and is_neural)) and viscous:
-                ok = (
-                    M._apply_pure_neural_cl_fallback(0.0001 if val == 0.0 else val)
-                    if mode == "cl"
-                    else M._apply_pure_neural_fallback(val)
-                )
-                is_neural = bool(getattr(M.post, "is_neural_result", False))
-                is_valid = False
-
-            if is_valid or (M.glob.conv and is_neural):
-                cd_v = float(M.post.cd if viscous else M.post.cdpi)
-                solver_src = getattr(
-                    M.post,
-                    "solver_source",
-                    "AeroMoE" if is_neural else ("IBL" if viscous else "Inviscid"),
-                )
-                xt_u = float(getattr(M.post, "xtr_upper", M.vsol.Xt[1, 1])) if is_neural else (float(M.vsol.Xt[1, 1]) if viscous else 0.0)
-                xt_l = float(getattr(M.post, "xtr_lower", M.vsol.Xt[0, 1])) if is_neural else (float(M.vsol.Xt[0, 1]) if viscous else 0.0)
-                cl_v = float(M.post.cl)
-                out_map[val] = {
-                    "alpha": float(M.oper.alpha),
-                    "cl": cl_v,
-                    "cd": cd_v,
-                    "cdp": float(M.post.cdp if viscous else M.post.cdpi),
-                    "cdf": float(M.post.cdf if viscous else 0.0),
-                    "cm": float(M.post.cm),
-                    "l_d": float(cl_v / cd_v) if (viscous and cd_v > 0) else 0.0,
-                    "xt_up": xt_u,
-                    "xt_lo": xt_l,
-                    "solver": solver_src,
-                    "is_neural": is_neural,
+            cd_v = float(res["cd"])
+            cl_v = float(res["cl"])
+            out_map[val] = {
+                "alpha": float(res["alpha"]),
+                "cl": cl_v,
+                "cd": cd_v,
+                "cdp": float(res.get("cdp", cd_v)),
+                "cdf": float(res.get("cdf", 0.0)),
+                "cm": float(res["cm"]),
+                "l_d": float(cl_v / cd_v) if (viscous and cd_v > 0) else 0.0,
+                "xt_up": float(res.get("xt_up", 0.0)),
+                "xt_lo": float(res.get("xt_lo", 0.0)),
+                "solver": str(res["solver"]),
+                "is_neural": is_neural,
+            }
+            if dump_alpha is not None and abs(val - dump_alpha) < 1e-3 and not is_neural and viscous:
+                up_i = list(M.vsol.Is[1])
+                lo_i = list(M.vsol.Is[0])
+                vinf = M.param.Vinf if M.param.Vinf > 0 else 1.0
+                profile_data = {
+                    "x_up": M.foil.x[0, up_i].tolist(),
+                    "cp_up": M.post.cp[up_i].tolist(),
+                    "ue_up": (M.post.ue[up_i] / vinf).tolist(),
+                    "ds_up": M.post.ds[up_i].tolist(),
+                    "th_up": M.post.th[up_i].tolist(),
+                    "cf_up": M.post.cf[up_i].tolist(),
+                    "hk_up": M.post.Hk[up_i].tolist(),
+                    "x_lo": M.foil.x[0, lo_i].tolist(),
+                    "cp_lo": M.post.cp[lo_i].tolist(),
+                    "ue_lo": (M.post.ue[lo_i] / vinf).tolist(),
+                    "ds_lo": M.post.ds[lo_i].tolist(),
+                    "th_lo": M.post.th[lo_i].tolist(),
+                    "cf_lo": M.post.cf[lo_i].tolist(),
+                    "hk_lo": M.post.Hk[lo_i].tolist(),
                 }
-                if dump_alpha is not None and abs(val - dump_alpha) < 1e-3 and not is_neural and viscous:
-                    up_i = list(M.vsol.Is[1])
-                    lo_i = list(M.vsol.Is[0])
-                    vinf = M.param.Vinf if M.param.Vinf > 0 else 1.0
-                    profile_data = {
-                        "x_up": M.foil.x[0, up_i].tolist(),
-                        "cp_up": M.post.cp[up_i].tolist(),
-                        "ue_up": (M.post.ue[up_i] / vinf).tolist(),
-                        "ds_up": M.post.ds[up_i].tolist(),
-                        "th_up": M.post.th[up_i].tolist(),
-                        "cf_up": M.post.cf[up_i].tolist(),
-                        "hk_up": M.post.Hk[up_i].tolist(),
-                        "x_lo": M.foil.x[0, lo_i].tolist(),
-                        "cp_lo": M.post.cp[lo_i].tolist(),
-                        "ue_lo": (M.post.ue[lo_i] / vinf).tolist(),
-                        "ds_lo": M.post.ds[lo_i].tolist(),
-                        "th_lo": M.post.th[lo_i].tolist(),
-                        "cf_lo": M.post.cf[lo_i].tolist(),
-                        "hk_lo": M.post.Hk[lo_i].tolist(),
-                    }
-            prev_physics_conv = bool(is_valid)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return out_map, elapsed_ms, profile_data, M
@@ -726,7 +720,6 @@ def run_all_benchmarks() -> Dict[str, Any]:
             "sf_prof": sf_prof, "xf_prof": xf_prof,
         }
 
-    SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
     RESULTS_JSON.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return data
 
@@ -1169,17 +1162,45 @@ def write_markdown_report(data: Dict[str, Any], plot_paths: Dict[str, str]) -> N
     lines.append(f"![BL Profiles and Summary]({plot_paths['fig7']})\n")
 
     lines.append("## 7. Key Technical Findings & Solver Diagnostics\n")
-    lines.append("- **High-Precision Attached & Separation-Bubble Physics**: Across the attached polar core (`-4° <= alpha <= +10°`), SwiftFoil reproduces XFOIL 6.99 closely in `Cl`, `Cd`, `Cm`, and free transition `Xtr`. On **Eppler 387** at `Re = 2e5, alpha = 6°`, SwiftFoil captures the laminar separation bubble displacement peak (`delta*`), predicting `Cl = 1.0593` (`1.0598` in XFOIL), `Cd = 0.01303` (`0.01291` in XFOIL), and `Xtr_u = 0.518` (`0.510` in XFOIL).")
-    lines.append("- **Superior Stall & Cliff Convergence**: Across all 446 viscous evaluations, SwiftFoil converged **97.8% (436/446)** purely in its coupled IBL solver (`IBL` / `IBL+NN`) and **100.0% (446/446)** with `AeroMoE` fallback, compared to **94.4% (421/446)** in XFOIL 6.99.")
-    lines.append("- **Post-Stall / Bifurcation Branches Explain Aggregate Drag Outliers**: On high-camber **NACA 8412** near `alpha = -8°` (`Cl = 0.0` cliff), **NACA 4412** at `-12°..-14°`, and **NACA 23012** at `-12°`, multiple physically valid equilibrium branches exist (attached vs. massively separated lower-surface flow), where one solver settles on the attached branch (`Cd ~ 100–190` counts) while the other settles on the separated branch (`Cd ~ 1100+` counts). Both `Mach = 0.4` (`NACA 8412`) and `NACA 8412 Cl = 0.0` at `Re = 1e6` exhibit this exact branch bifurcation (where XFOIL itself jumps from `-8.28°` at `Re=1e6, M=0.0` to `-13.42°` at `Re=2e5, M=0.4` and fails to converge at 3 of the 12 `NACA 8412 Cl=0` points).")
-    lines.append("- **Environmental `-Tu` / `-ks` & `Ncrit` Parity**: Running SwiftFoil with `-Tu 0.002 -ks 0.0005` (`effective Ncrit = 4.985`) matched XFOIL configured at `N = 4.985` to **1.12 counts MAE($C_d$)** and **0.0006 c MAE($X_{tr,u}$)**.")
-    lines.append("- **Target-$C_l$, Compressibility, & Inviscid Parity**: `NACA 2412` Target-$C_l$ (`0.0..1.25` at `M = 0.2`) achieved `MAE(alpha) = 0.028°` and `MAE(Cd) = 0.40 counts`; Karman-Tsien Mach scaling (`M = 0.0..0.6`) matched within `0.4–2.3 counts` on attached points; Inviscid potential flow matched within `0.00014–0.00021 Cl` and `<= 0.00003 Cm`.")
+    e387_f = data["suite_f"]["e387_a6_re2e5"]
+    e387_sf = e387_f.get("sf_scalar") or {}
+    e387_xf = e387_f.get("xf_scalar") or {}
+    tu_ks_p = data["suite_d"]["tu_ks_sync"]["stats"]["phys"]
+    cl24_p = data["suite_e"]["cl_mode"]["naca2412"]["stats"]["phys"]
+    inv_cls = [
+        (data["suite_e"]["inviscid"][fid]["stats"]["phys"].get("mae_cl") or 0.0)
+        for fid in ("naca0012", "naca2412")
+    ]
+    inv_cms = [
+        (data["suite_e"]["inviscid"][fid]["stats"]["phys"].get("mae_cm") or 0.0)
+        for fid in ("naca0012", "naca2412")
+    ]
+    fast_sf_times = [sa[k]["sf_ms"] / 1000.0 for k in ("naca0012", "naca2412", "cst_airfoil", "naca0012_flap")]
+    fast_xf_times = [sa[k]["xf_ms"] / 1000.0 for k in ("naca0012", "naca2412", "cst_airfoil", "naca0012_flap")]
+    slow_sf_entry = max(sa.values(), key=lambda item: item["sf_ms"])
+    lines.append(
+        f"- **High-Precision Attached & Separation-Bubble Physics**: Across the attached polar core (`-4° <= alpha <= +10°`), SwiftFoil reproduces XFOIL 6.99 closely in `Cl`, `Cd`, `Cm`, and free transition `Xtr`. On **Eppler 387** at `Re = 2e5, alpha = 6°`, SwiftFoil captures the laminar separation bubble displacement peak (`delta*`), predicting `Cl = {_fmt(e387_sf.get('cl'), '.4f')}` (`{_fmt(e387_xf.get('cl'), '.4f')}` in XFOIL), `Cd = {_fmt(e387_sf.get('cd'), '.5f')}` (`{_fmt(e387_xf.get('cd'), '.5f')}` in XFOIL), and `Xtr_u = {_fmt(e387_sf.get('xt_up'), '.3f')}` (`{_fmt(e387_xf.get('xt_up'), '.3f')}` in XFOIL)."
+    )
+    lines.append(
+        f"- **Superior Stall & Cliff Convergence**: Across all {tot_pts} viscous evaluations, SwiftFoil converged **{100.0 * tot_sf_phys / tot_pts:.1f}% ({tot_sf_phys}/{tot_pts})** purely in its coupled IBL solver (`IBL` / `IBL+NN`) and **{100.0 * tot_sf_all / tot_pts:.1f}% ({tot_sf_all}/{tot_pts})** with `AeroMoE` fallback, compared to **{100.0 * tot_xf / tot_pts:.1f}% ({tot_xf}/{tot_pts})** in XFOIL 6.99."
+    )
+    lines.append(
+        "- **Post-Stall / Bifurcation Branches Explain Aggregate Drag Outliers**: On high-camber **NACA 8412** near `alpha = -8°` (`Cl = 0.0` cliff), **NACA 4412** at `-12°..-14°`, and **NACA 23012** at `-12°`, multiple physically valid equilibrium branches exist (attached vs. massively separated lower-surface flow), where one solver settles on the attached branch (`Cd ~ 100–190` counts) while the other settles on the separated branch (`Cd ~ 1100+` counts). Both `Mach = 0.4` (`NACA 8412`) and `NACA 8412 Cl = 0.0` at `Re = 1e6` exhibit this exact branch bifurcation."
+    )
+    lines.append(
+        f"- **Environmental `-Tu` / `-ks` & `Ncrit` Parity**: Running SwiftFoil with `-Tu 0.002 -ks 0.0005` (`effective Ncrit = 4.985`) matched XFOIL configured at `N = 4.985` to **{_fmt(tu_ks_p.get('mae_cd_cnt'), '.2f')} counts MAE($C_d$)** and **{_fmt(tu_ks_p.get('mae_xtu'), '.4f')} c MAE($X_{{tr,u}}$)**."
+    )
+    lines.append(
+        f"- **Target-$C_l$, Compressibility, & Inviscid Parity**: `NACA 2412` Target-$C_l$ (`0.0..1.25` at `M = 0.2`) achieved `MAE(alpha) = {_fmt(cl24_p.get('mae_alpha'), '.4f')}°` and `MAE(Cd) = {_fmt(cl24_p.get('mae_cd_cnt'), '.2f')} counts`; Inviscid potential flow matched within `{min(inv_cls):.5f}–{max(inv_cls):.5f} Cl` and `<= {max(inv_cms):.5f} Cm`."
+    )
     t30 = data["suite_d"]["trip_30"]["stats"]["phys"]
     ta = data["suite_d"]["trip_asym"]["stats"]["phys"]
     lines.append(
         f"- **Forced Transition Trips (`--xtr`) XFOIL Parity**: Across symmetric (`Xtr = (0.30, 0.30)`) and asymmetric (`Xtr = (0.05, 0.50)`) trips on **NACA 2412**, SwiftFoil reproduces XFOIL 6.99 to **{_fmt(t30['mae_cd_cnt'], '.2f')} / {_fmt(ta['mae_cd_cnt'], '.2f')} counts MAE($C_d$)**, **{_fmt(t30['mae_xtu'], '.4f')} / {_fmt(ta['mae_xtu'], '.4f')} c MAE($X_{{tr,u}}$)**, and **{_fmt(t30['mae_xtl'], '.4f')} / {_fmt(ta['mae_xtl'], '.4f')} c MAE($X_{{tr,l}}$)** — clamping transition sharply at the requested trip while seamlessly yielding to natural $e^N$ transition whenever natural amplification reaches $N_{{crit}}$ upstream."
     )
-    lines.append("- **Wall-Clock Runtime**: On well-behaved airfoils (`NACA 0012`, `2412`, `CST Custom`, `NACA 0012 + Flap`), warmed SwiftFoil sweeps complete a 15–33 point polar in **2.4–5.1 s** (close to native Fortran `xfoil.exe`'s **1.2–2.3 s**). On heavily separated low-`alpha` cases (`Eppler 387` at `-12°..-4°`), SwiftFoil spent **118.4 s** exhausting continuation/anchor retries before deploying `AeroMoE`.\n")
+    lines.append(
+        f"- **Wall-Clock Runtime**: On well-behaved airfoils (`NACA 0012`, `2412`, `CST Custom`, `NACA 0012 + Flap`), warmed SwiftFoil sweeps complete a 15–33 point polar in **{min(fast_sf_times):.1f}–{max(fast_sf_times):.1f} s** (vs. native Fortran `xfoil.exe`'s **{min(fast_xf_times):.1f}–{max(fast_xf_times):.1f} s**). Slowest Suite A polar: **{slow_sf_entry['label']}** in **{slow_sf_entry['sf_ms']/1000.0:.1f} s**.\n"
+    )
 
     REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
 

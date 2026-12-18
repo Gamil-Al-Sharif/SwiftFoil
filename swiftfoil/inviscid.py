@@ -1,11 +1,24 @@
 """
-inviscid.py: High-performance core for aerodynamic panel methods.
-Contains Numba-optimized functions for evaluating linear/constant vortex 
-and source panels. Calculates the Aerodynamic Influence Coefficient (AIC) 
-matrix, solves for vorticity distribution, builds the predictor-corrector wake,
-and establishes the mass-transpiration boundary matrices.
+==============================================================================
+FILE: inviscid.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+Based on mfoil.py (v 2023-06-28) by Krzysztof J. Fidkowski (MIT License)
+Reference: https://websites.umich.edu/~kfid/codes.html
+==============================================================================
+DESCRIPTION:
+    High-performance core for aerodynamic panel methods.
+    Contains Numba-optimized functions for evaluating linear/constant vortex
+    and source panels. Calculates the Aerodynamic Influence Coefficient (AIC)
+    matrix, solves for vorticity distribution, builds the predictor-corrector wake,
+    and establishes the mass-transpiration boundary matrices.
+==============================================================================
 """
-
 from __future__ import annotations
 import numpy as np
 from scipy import sparse

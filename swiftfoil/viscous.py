@@ -1,9 +1,22 @@
 """
-viscous.py: Interactive Boundary Layer (IBL) Newton-Raphson Solver.
-Manages the coupled viscous-inviscid global system, boundary layer initialization,
-transition tracking, and sparse Jacobian assembly.
+==============================================================================
+FILE: viscous.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+Based on mfoil.py (v 2023-06-28) by Krzysztof J. Fidkowski (MIT License)
+Reference: https://websites.umich.edu/~kfid/codes.html
+==============================================================================
+DESCRIPTION:
+    Interactive Boundary Layer (IBL) Newton-Raphson Solver.
+    Manages the coupled viscous-inviscid global system, boundary layer initialization,
+    transition tracking, and sparse Jacobian assembly.
+==============================================================================
 """
-
 from __future__ import annotations
 import numpy as np
 from scipy import sparse

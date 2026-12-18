@@ -1,36 +1,38 @@
 """
-================================================================================
+==============================================================================
 FILE: cli.py
-PROJECT: SwiftFoil / AeroForgeX
-================================================================================
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    Comprehensive Command Line Interface (CLI) for the SwiftFoil Aerodynamic Engine.
 
-Comprehensive Command Line Interface (CLI) for the SwiftFoil Aerodynamic Engine.
+    SwiftFoil is a high-performance subsonic airfoil analysis tool. It tightly couples
+    a higher-order Panel Method (for inviscid outer flow) with an Interactive
+    Boundary Layer (IBL) formulation (for viscous effects, boundary layer growth,
+    and wake displacement).
 
-SwiftFoil is a high-performance subsonic airfoil analysis tool. It tightly couples
-a higher-order Panel Method (for inviscid outer flow) with an Interactive
-Boundary Layer (IBL) formulation (for viscous effects, boundary layer growth,
-and wake displacement).
+    This CLI exposes the full power of the Python/Numba core to the terminal,
+    allowing automated scripting, massive data generation, and rapid prototyping.
 
-This CLI exposes the full power of the Python/Numba core to the terminal,
-allowing automated scripting, massive data generation, and rapid prototyping.
-
-Capabilities:
-  - Single-point analysis (fixed angle of attack or target Cl)
-  - Multi-point sweeps (Alpha, Cl, Mach, or Reynolds)
-  - Multiple Geometry Sources (NACA, Custom .dat files, CST Weights)
-  - Forced Transition (e^N method, Tu/ks Mack sync) and boundary layer tripping
-  - Adaptive Mesh Refinement based on curvature and pressure gradients
-  - Physics-Guided Continuation, Center-Outward Sweeps, & AeroMoE_Net Hybrid Controls
+    Capabilities:
+    - Single-point analysis (fixed angle of attack or target Cl)
+    - Multi-point sweeps (Alpha, Cl, Mach, or Reynolds)
+    - Multiple Geometry Sources (NACA, Custom .dat files, CST Weights)
+    - Forced Transition (e^N method, Tu/ks Mack sync) and boundary layer tripping
+    - Adaptive Mesh Refinement based on curvature and pressure gradients
+    - Physics-Guided Continuation, Center-Outward Sweeps, & AeroMoE_Net Hybrid Controls
     (--no-smart, --no-amn, --no-amn-fallback, --full-amn, --amn-tier, --amn-variant)
-  - Newton Solver Overrides (--relax, --rtol, --no-gmres, --solver-verb)
-  - Flap kinematics and hinge moment extraction
-  - Full data export (CSV/JSON/Polars/Summary) and Matplotlib visualization
-
-Author: SwiftFoil Team
-Version: 1.2.0
-================================================================================
+    - Newton Solver Overrides (--relax, --rtol, --no-gmres, --solver-verb)
+    - Flap kinematics and hinge moment extraction
+    - Full data export (CSV/JSON/Polars/Summary) and Matplotlib visualization
+==============================================================================
 """
-
 import argparse
 import sys
 import os
@@ -1646,6 +1648,16 @@ def main() -> None:
     visc_flag = args.viscous or args.full_amn or (args.re > 0) or has_pos_rseq
     if visc_flag and args.re == 0 and not has_pos_rseq:
         args.re = 1e5  # Default initialization
+
+    if visc_flag and not args.no_amn:
+        from .neural_init import get_aeromoe_unavailable_message, is_aeromoe_available
+
+        if not is_aeromoe_available():
+            missing_msg = get_aeromoe_unavailable_message()
+            if args.full_amn:
+                parser.error(missing_msg)
+            elif not args.quiet:
+                print_warning(missing_msg)
 
     # Calculate and Display PROFOIL Exact Geometric Diagnostics
     if not args.quiet:

@@ -1,5 +1,18 @@
-"""Unit and numerical parity tests for Ncrit, transpiration, geometry cache, and Schur solve."""
-
+"""
+==============================================================================
+FILE: test_numerics_and_ncrit.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    Unit and numerical parity tests for Ncrit, transpiration, geometry cache, and Schur solve.
+==============================================================================
+"""
 import numpy as np
 import pytest
 from scipy import sparse

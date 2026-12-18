@@ -1,12 +1,23 @@
 """
-adjoint.py: Discrete Coupled Aero-Viscous Adjoint Sensitivity Engine.
+==============================================================================
+FILE: adjoint.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    Discrete Coupled Aero-Viscous Adjoint Sensitivity Engine.
 
-Computes exact coupled derivatives of aerodynamic functionals (Cl, Cd, Cm, L/D)
-with respect to angle of attack (alpha), Reynolds number (Re), Mach number (Ma),
-CST(4,4) shape weights, and surface normal coordinates by solving the exact
-Schur-complement transpose linear system of SwiftFoil's coupled IBL solver.
+    Computes exact coupled derivatives of aerodynamic functionals (Cl, Cd, Cm, L/D)
+    with respect to angle of attack (alpha), Reynolds number (Re), Mach number (Ma),
+    CST(4,4) shape weights, and surface normal coordinates by solving the exact
+    Schur-complement transpose linear system of SwiftFoil's coupled IBL solver.
+==============================================================================
 """
-
 from __future__ import annotations
 
 import copy

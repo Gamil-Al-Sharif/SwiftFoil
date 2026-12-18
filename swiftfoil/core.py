@@ -1,8 +1,21 @@
 """
-core.py: Defines the foundational data structures and the main SwiftFoil orchestrator class.
-Strict type hinting is utilized to ensure memory safety and maintainability.
+==============================================================================
+FILE: core.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+Based on mfoil.py (v 2023-06-28) by Krzysztof J. Fidkowski (MIT License)
+Reference: https://websites.umich.edu/~kfid/codes.html
+==============================================================================
+DESCRIPTION:
+    Defines the foundational data structures and the main SwiftFoil orchestrator class.
+    Strict type hinting is utilized to ensure memory safety and maintainability.
+==============================================================================
 """
-
 import numpy as np
 from typing import Any, Dict, List, Optional, Tuple
 from .geometry import (
@@ -405,12 +418,24 @@ class SwiftFoil:
 
         return is_neural_domain(self.oper.Re, self.oper.Ma)
 
+    def _warn_missing_amn_once(self) -> None:
+        """Emit a single clear notice when AeroMoE_Net is requested/allowed but not installed."""
+        if getattr(self, "_warned_missing_amn", False) or int(getattr(self.param, "verb", 0)) <= 0:
+            return
+        from .neural_init import get_aeromoe_unavailable_message, is_aeromoe_available
+
+        if not is_aeromoe_available():
+            self._warned_missing_amn = True
+            print(f"[!] {get_aeromoe_unavailable_message()}")
+
     def solve_pure_amn(self) -> bool:
         """Evaluate the aerodynamic solution purely via AeroMoE_Net without IBL/Newton."""
         self.glob.conv = False
         self.post.is_neural_result = False
         self.oper.use_neural = False
         if not self._neural_enabled():
+            if getattr(self.oper, "allow_amn", True):
+                self._warn_missing_amn_once()
             return False
         if self.oper.givencl:
             return bool(self._apply_pure_neural_cl_fallback(self.oper.cltgt))
@@ -425,6 +450,8 @@ class SwiftFoil:
         ):
             return False
         from .neural_init import run_neural_inference
+
+        self._warn_missing_amn_once()
 
         self.oper.alpha = target_alpha
         res = run_neural_inference(

@@ -1,14 +1,22 @@
 """
 ==============================================================================
 FILE: geometry.py
-PROJECT: SwiftFoil / AeroForgeX
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
 ==============================================================================
-
-Contains exact mathematical routines for geometry manipulation,
-NACA profile generation, CST (Class Shape Transformation) parameterization,
-Coordinate Auto-Healing, and Curvature-based Paneling (splines).
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+Based on mfoil.py (v 2023-06-28) by Krzysztof J. Fidkowski (MIT License)
+Reference: https://websites.umich.edu/~kfid/codes.html
+==============================================================================
+DESCRIPTION:
+    Contains exact mathematical routines for geometry manipulation,
+    NACA profile generation, CST (Class Shape Transformation) parameterization,
+    Coordinate Auto-Healing, and Curvature-based Paneling (splines).
+==============================================================================
 """
-
 import numpy as np
 from scipy.interpolate import CubicSpline, interp1d,PchipInterpolator
 from numba import njit

@@ -1,5 +1,18 @@
-"""Analytical vs. central finite-difference Jacobian verification for boundary_layer.py."""
-
+"""
+==============================================================================
+FILE: test_jacobians.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    Analytical vs. central finite-difference Jacobian verification for boundary_layer.py.
+==============================================================================
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass

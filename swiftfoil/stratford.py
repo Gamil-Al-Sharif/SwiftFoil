@@ -1,5 +1,18 @@
-"""Closed-form separation and laminar-bubble early-warning predictors for SwiftFoil."""
-
+"""
+==============================================================================
+FILE: stratford.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    Closed-form separation and laminar-bubble early-warning predictors for SwiftFoil.
+==============================================================================
+"""
 from __future__ import annotations
 
 from typing import Dict, Tuple

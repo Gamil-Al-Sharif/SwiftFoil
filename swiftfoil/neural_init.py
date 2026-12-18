@@ -1,9 +1,14 @@
 """
 ==============================================================================
 FILE: neural_init.py
-PROJECT: SwiftFoil Aerodynamic Solver
-EDITION: SwiftFoil Master Neural Initializer v3.0 (AeroMoE_Net Integration)
-
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
 DESCRIPTION:
     Integrates the trained AeroMoE_Net Pure-NumPy inference engine
     (``../AeroMoE_Net/AeroMoE_Net_super_engine_np.py``) and updated model weights
@@ -15,7 +20,7 @@ DESCRIPTION:
       - Supports tiers: '128', '256', '512', 'ensemble' (default: '512')
       - Supports variants: 'swa' (default, Nov-21 SWA weights) or 'npz'
 
-INTEGRATION MODES:
+    INTEGRATION MODES:
     1. INITIALIZER FALLBACK (Phase 2): Uses neural displacement thickness
        delta* to compute the viscous-decambered edge velocity Ue_bal and
        updated stagnation point via transpiration coupling, marches the laminar
@@ -25,7 +30,6 @@ INTEGRATION MODES:
        CM, Xtr) directly for deeply stalled / intractable flight regimes.
 ==============================================================================
 """
-
 import importlib.util
 import os
 import sys
@@ -36,46 +40,160 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 # ----------------------------------------------------------------------------
-# LOCATE AeroMoE_Net & Models/
+# LOCATE AeroMoE_Net (Installed Python Package, AeroMoE_Net_path.txt, or Folder)
 # ----------------------------------------------------------------------------
 _PKG_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _PKG_DIR.parent
+_PATH_CONFIG_FILE = _REPO_ROOT / "AeroMoE_Net_path.txt"
 _ENV_NEURAL_DIR = os.environ.get("AEROMOE_NET_DIR", "").strip()
+
+
+def _read_aeromoe_path_file(path_file: Optional[Path] = None) -> list[Path]:
+    """Read candidate AeroMoE_Net directories from AeroMoE_Net_path.txt."""
+    cfg_candidates = []
+    if path_file is not None:
+        cfg_candidates.append(Path(path_file))
+    else:
+        cfg_candidates.append(_PATH_CONFIG_FILE)
+        cwd_cfg = Path("AeroMoE_Net_path.txt")
+        if cwd_cfg.resolve() != _PATH_CONFIG_FILE.resolve():
+            cfg_candidates.append(cwd_cfg)
+
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for cfg in cfg_candidates:
+        if not cfg.is_file():
+            continue
+        try:
+            text = cfg.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].strip().strip('"').strip("'")
+            if not line:
+                continue
+            p = Path(line)
+            if not p.is_absolute():
+                p = (cfg.resolve().parent / p).resolve()
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                dirs.append(p)
+    return dirs
+
+
 _CANDIDATE_NEURAL_DIRS = [
     *([Path(_ENV_NEURAL_DIR)] if _ENV_NEURAL_DIR else []),
-    _PKG_DIR.parent / "AeroMoE_Net",
+    *_read_aeromoe_path_file(_PATH_CONFIG_FILE),
+    _REPO_ROOT.parent / "AeroMoE_Net",
+    _REPO_ROOT / "AeroMoE_Net",
     Path("../AeroMoE_Net"),
     Path("AeroMoE_Net"),
 ]
 
 
+def _resolve_models_dir(neural_dir: Path, mod: object) -> Path:
+    """Resolve Models directory cleanly, honoring AeroMoE_Net DEFAULT_MODELS_DIR when set."""
+    default_models = getattr(mod, "DEFAULT_MODELS_DIR", None)
+    if default_models:
+        p_def = Path(str(default_models))
+        if p_def.exists():
+            return p_def.resolve()
+    models_dir = neural_dir / "Models"
+    return (models_dir if models_dir.exists() else neural_dir).resolve()
+
+
+def _try_import_installed_aeromoe() -> (
+    Tuple[bool, Optional[Path], Optional[Path], Optional[object], Optional[object], Optional[object]]
+):
+    """Attempt importing AeroMoE_Net directly as an installed Python package."""
+    for mod_name in ("aeromoe_net", "AeroMoE_Net_super_engine_np"):
+        try:
+            if mod_name == "aeromoe_net":
+                import importlib
+
+                importlib.import_module("aeromoe_net")
+                mod = importlib.import_module("AeroMoE_Net_super_engine_np")
+            else:
+                import importlib
+
+                mod = importlib.import_module("AeroMoE_Net_super_engine_np")
+            cst_cls = getattr(mod, "CST_Engine", None)
+            pred_cls = getattr(mod, "AeroMoE_NetSuperPredictorNP", None)
+            if cst_cls is None or pred_cls is None:
+                continue
+            mod_file = getattr(mod, "__file__", None)
+            neural_dir = Path(mod_file).resolve().parent if mod_file else Path.cwd()
+            models_dir = _resolve_models_dir(neural_dir, mod)
+            return True, neural_dir, models_dir, mod, cst_cls, pred_cls
+        except Exception:
+            continue
+    return False, None, None, None, None, None
+
+
 def _load_aeromoe_engine(
-    candidate_dirs: Sequence[Path],
+    candidate_dirs: Optional[Sequence[Path]] = None,
+    path_file: Optional[Path] = None,
+    try_import: Optional[bool] = None,
 ) -> Tuple[Path, Path, bool, Optional[object], Optional[object], Optional[object]]:
-    """Locate and dynamically load AeroMoE_Net_super_engine_np without failing import."""
+    """
+    Locate and load AeroMoE_Net without failing import.
+
+    Discovery order (when ``candidate_dirs`` is None):
+      1. Installed Python library (``import aeromoe_net`` / ``AeroMoE_Net_super_engine_np``),
+         unless ``AEROMOE_NET_DIR`` overrides it.
+      2. Path(s) configured in ``AeroMoE_Net_path.txt`` (or ``path_file``).
+      3. Sibling / local ``AeroMoE_Net`` checkout directories.
+    """
+    explicit_dirs = candidate_dirs is not None
+    if try_import is None:
+        try_import = not explicit_dirs
+
+    if try_import and not _ENV_NEURAL_DIR:
+        ok, imp_dir, imp_models, imp_mod, imp_cst, imp_pred = _try_import_installed_aeromoe()
+        if ok and imp_dir is not None and imp_models is not None:
+            return imp_dir, imp_models, True, imp_mod, imp_cst, imp_pred
+
+    if candidate_dirs is None:
+        dirs_to_scan = [
+            *([Path(_ENV_NEURAL_DIR)] if _ENV_NEURAL_DIR else []),
+            *_read_aeromoe_path_file(path_file),
+            _REPO_ROOT.parent / "AeroMoE_Net",
+            _REPO_ROOT / "AeroMoE_Net",
+            Path("../AeroMoE_Net"),
+            Path("AeroMoE_Net"),
+        ]
+    else:
+        dirs_to_scan = [*(_read_aeromoe_path_file(path_file) if path_file is not None else []), *candidate_dirs]
+
     found_dir = next(
-        (p.resolve() for p in candidate_dirs if (p / "AeroMoE_Net_super_engine_np.py").exists()),
+        (p.resolve() for p in dirs_to_scan if (p / "AeroMoE_Net_super_engine_np.py").exists()),
         None,
     )
     if found_dir is None:
-        fallback_dir = (_PKG_DIR.parent / "AeroMoE_Net").resolve()
+        if try_import and _ENV_NEURAL_DIR:
+            ok, imp_dir, imp_models, imp_mod, imp_cst, imp_pred = _try_import_installed_aeromoe()
+            if ok and imp_dir is not None and imp_models is not None:
+                return imp_dir, imp_models, True, imp_mod, imp_cst, imp_pred
+        fallback_dir = (_REPO_ROOT / "AeroMoE_Net").resolve()
         return fallback_dir, fallback_dir, False, None, None, None
 
     neural_dir = found_dir
-    models_dir = neural_dir / "Models"
-    if not models_dir.exists():
-        models_dir = neural_dir
-
     super_engine_path = neural_dir / "AeroMoE_Net_super_engine_np.py"
     if not super_engine_path.exists():
-        return neural_dir, models_dir, False, None, None, None
+        return neural_dir, neural_dir, False, None, None, None
+
+    if str(neural_dir) not in sys.path:
+        sys.path.insert(0, str(neural_dir))
 
     try:
         spec = importlib.util.spec_from_file_location("_aeromoe_super_engine_np", str(super_engine_path))
         if spec is None or spec.loader is None:
-            return neural_dir, models_dir, False, None, None, None
+            return neural_dir, neural_dir, False, None, None, None
         mod = importlib.util.module_from_spec(spec)
         sys.modules.setdefault("_aeromoe_super_engine_np", mod)
         spec.loader.exec_module(mod)
+        models_dir = _resolve_models_dir(neural_dir, mod)
         return (
             neural_dir,
             models_dir,
@@ -85,7 +203,7 @@ def _load_aeromoe_engine(
             mod.AeroMoE_NetSuperPredictorNP,
         )
     except Exception:
-        return neural_dir, models_dir, False, None, None, None
+        return neural_dir, neural_dir, False, None, None, None
 
 
 (
@@ -95,12 +213,31 @@ def _load_aeromoe_engine(
     _aeromoe_mod,
     CST_Engine,
     AeroMoE_NetSuperPredictorNP,
-) = _load_aeromoe_engine(_CANDIDATE_NEURAL_DIRS)
+) = _load_aeromoe_engine()
+
+
+def is_aeromoe_available() -> bool:
+    """Return True iff the AeroMoE_Net inference engine and weights are available."""
+    return bool(_AEROMOE_AVAILABLE and AeroMoE_NetSuperPredictorNP is not None)
+
+
+def get_aeromoe_unavailable_message() -> str:
+    """Return a clear, actionable message when AeroMoE_Net cannot be found."""
+    return (
+        "AeroMoE_Net was not found (checked Python package import and "
+        f"'{_PATH_CONFIG_FILE.name}'). "
+        "Install AeroMoE_Net (`pip install git+https://github.com/Gamil-Al-Sharif/AeroMoE_Net.git`), "
+        f"write the cloned repository path into '{_PATH_CONFIG_FILE}', "
+        "or pass `--no-amn` to run SwiftFoil in pure IBL mode."
+    )
+
 
 __all__ = [
     "Neural_DIR",
     "MODELS_DIR",
     "CST_Engine",
+    "is_aeromoe_available",
+    "get_aeromoe_unavailable_message",
     "is_neural_domain",
     "run_neural_inference",
     "apply_neural_overlay",

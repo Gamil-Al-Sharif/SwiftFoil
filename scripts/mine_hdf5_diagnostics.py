@@ -1,5 +1,18 @@
-"""Stream master_unified_data.h5 to audit regimes and build balanced train/val IBL samples."""
-
+"""
+==============================================================================
+FILE: mine_hdf5_diagnostics.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+==============================================================================
+DESCRIPTION:
+    Stream master_unified_data.h5 to audit regimes and build balanced train/val IBL samples.
+==============================================================================
+"""
 from __future__ import annotations
 
 import argparse

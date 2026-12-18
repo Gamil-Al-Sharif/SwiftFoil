@@ -1,13 +1,26 @@
 """
-postprocess.py: High-performance aerodynamic force integration and visualization.
-Calculates exact lift, moment, pressure drag, and skin friction coefficients.
-Features Numba JIT-compiled panel integration loops for maximum performance 
-without any mathematical simplifications.
+==============================================================================
+FILE: postprocess.py
+PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
+CONTACT: mely104haja@gmail.com
+==============================================================================
+MIT License
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+Based on mfoil.py (v 2023-06-28) by Krzysztof J. Fidkowski (MIT License)
+Reference: https://websites.umich.edu/~kfid/codes.html
+==============================================================================
+DESCRIPTION:
+    High-performance aerodynamic force integration and visualization.
+    Calculates exact lift, moment, pressure drag, and skin friction coefficients.
+    Features Numba JIT-compiled panel integration loops for maximum performance
+    without any mathematical simplifications.
 
-Also contains the Matplotlib routines for plotting Cp curves, Airfoil geometry,
-Interactive Boundary Layer displacement thickness, and Multi-Format Data Export.
+    Also contains the Matplotlib routines for plotting Cp curves, Airfoil geometry,
+    Interactive Boundary Layer displacement thickness, and Multi-Format Data Export.
+==============================================================================
 """
-
 from __future__ import annotations
 import os
 import csv
