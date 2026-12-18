@@ -245,4 +245,31 @@ $$
   - Exact parameter equality verified between `work_data/discovered_separation_params.json` / `work_data/envelope_params.json` and hardcoded constants in `swiftfoil/stratford.py` and `swiftfoil/core.py`.
 - **Automated Test Verification:**
   - `pytest tests/test_jacobians.py -v`: **`17/17 passed`** (`rel_err < 1e-6`, `17.79s`).
-  - `pytest tests/ -v`: **`102/102 passed`** (`0` failures, `0` skipped, `1072.40s` across `test_app.py`, `test_cli_workflows.py`, `test_jacobians.py`, `test_numerics_and_ncrit.py`, `test_qa_parameter_ranges.py`, and `test_solver_physics.py`), including UTF-8 stream safety in `swiftfoil/cli.py`.
+  - `pytest tests/ -v`: **`109/109 passed`** (`0` failures, `0` skipped, `1114.22s` across `test_adjoint.py`, `test_app.py`, `test_cli_workflows.py`, `test_jacobians.py`, `test_numerics_and_ncrit.py`, `test_qa_parameter_ranges.py`, and `test_solver_physics.py`), including UTF-8 stream safety in `swiftfoil/cli.py`.
+
+---
+
+## 6. Pure-IBL Physics & Benchmark Frontier Follow-Up (`work_data/cand15_final_ibl.json`)
+
+Targeted diagnosis of the remaining Pure-IBL failure modes in `cand7_final_ibl.json` (`25` limit-cycles, `37` timeouts, `8` stagnations, `3` NaNs) identified four structural numerical bugs that were resolved without altering XFOIL physics:
+
+1. **Monotone PCHIP Fallback for Self-Intersecting Cubic Arc-Length Parameterization (`swiftfoil/geometry.py::spline_curvature`):**
+   - `interp1d(sk, s, kind='cubic')` overshot near leading edges on noisy/clustered `.dat` panels such as `Airfoils/e387.dat` (`min(ds) = -3.146e-5`), inverting panel ordering. Adding a strictly conditional fallback (`if np.any(np.diff(s) <= 1e-12): s = PchipInterpolator(sk, PPfine['X'].x)(sk_t)`) preserves bit-identical smooth geometries while making `e387` monotonically paneled (`min(ds) = +8.016e-4`).
+2. **Clamped Acoustic Sound-Speed Derivative (`swiftfoil/boundary_layer.py::_get_Mach2_njit`):**
+   - Set `c2_uk = 0.0` whenever `c2_raw <= 1e-6` so analytical Jacobians remain exact (`17/17` in `tests/test_jacobians.py`) across transonic velocity excursions.
+3. **Exact Karman–Tsien Edge-Velocity Ceiling (`swiftfoil/viscous.py::update_state`):**
+   - Replaced the incompressible clip `sqrt(2*H0) * 0.95` with the exact Karman–Tsien quadratic inverse targeting $u_{k,\max} = 0.90\sqrt{2 H_0}$, preventing $u_k$ from driving $c^2 \to 10^{-6}$ at $M_\infty = 0.55$.
+4. **Stuck Transition-Interval Advance at High Subsonic Mach (`swiftfoil/viscous.py::update_transition`):**
+   - When `march_amplification` stalls on `ilam == ilam0` (`Minf >= 0.4` or `U[2, Is[ilam0 + 1]] >= 0.30`) even though the actual coupled $(U_1, U_2)$ trapezoidal $\tilde{n}$ integration cannot reach $N_{\text{crit}}$ by $x_2$, advancing `ilam` by one station breaks the upper `xt = x2 - 1e-4*dx` clamp/limit-cycle trap without perturbing low-Mach hysteresis (`NACA 9412` `-6 deg`) or $M=0.2$ zero-lift sweeps (`NACA 8412` `Cl=0`).
+
+### 6.1 Overall Progression (`baseline_ibl.json` -> `cand7_final_ibl.json` -> `cand15_final_ibl.json`)
+
+| Artifact | Conv % (Count) | Mean Iters | P95 Iters | Median ms | Mean ms | Cl MAE | Cd MAE (cnt) | Cm MAE | Matched $N$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`baseline_ibl.json`** | `86.01%` (`578/672`) | `186.84` | `922.60` | `2628.6` | `12690.5` | `0.01284` | `15.78` | `0.00276` | `527` |
+| **`work_data/cand7_final_ibl.json`** | `89.14%` (`599/672`) | `222.89` | `1166.15` | `1618.5` | `8257.9` | `0.01271` | `15.49` | `0.00274` | `545` |
+| **`work_data/cand15_final_ibl.json`** | **`91.67%` (`616/672`)** | `197.56` | `1090.50` | **`1124.7`** | **`7686.1`** | **`0.01256`** | **`15.42`** | **`0.00268`** | **`559`** |
+
+- **Regime breakdown (`cand15_final_ibl.json`):** `low_re` **`100.00%` (`168/168`)** (`58.63` mean iters, `774.5 ms` median, `Cl MAE = 0.01996`), `cruise` **`97.62%` (`164/168`)** (`111.21` mean iters, `1832.1 ms` median, `Cl MAE = 0.01117`), `compressible` **`69.05%` (`116/168`)** (`+7.74 pp` vs `cand7`, `+16.07 pp` vs `baseline`, `Cl MAE = 0.00880`), `forced_trip` **`100.00%` (`168/168`)** (`40.15` mean iters, `637.3 ms` median, `Cl MAE = 0.00825`).
+- **Failure-mode shift (`cand7 -> cand15`):** `limit-cycle` drops **`25 -> 5 (-20)`** and `stagnation` drops `8 -> 7` (`timeout: 37 -> 39`, `NaN: 3 -> 5`).
+- **Rejected follow-up variants:** Unconditional `PchipInterpolator` degraded smooth NACA/S1223 accuracy (`Cl MAE = 0.01542`, `87.35%`); zeroing `xt_U1`/`xt_U2` at transition clamps broke root recovery; `Re >= 3e5` / `Minf >= 0.2` transition-advance gates broke `NACA 9412 -6 deg` hysteresis or slowed `NACA 8412 Ma=0.2 Cl=0` past the 30s CI cap.

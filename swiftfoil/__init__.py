@@ -5,6 +5,7 @@ Refactored for speed and modularity.
 """
 
 from .core import SwiftFoil
+from .adjoint import compute_sensitivities
 
 __version__ = "1.0.0"
-__all__ = ["SwiftFoil"]
+__all__ = ["SwiftFoil", "compute_sensitivities"]

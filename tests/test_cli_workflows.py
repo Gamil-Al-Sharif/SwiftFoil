@@ -12,14 +12,20 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _run_cli(*args: str, timeout: int = 180) -> subprocess.CompletedProcess:
-    proc = subprocess.run(
+def _run_cli_raw(*args: str, timeout: int = 180) -> subprocess.CompletedProcess:
+    return subprocess.run(
         [sys.executable, "-m", "swiftfoil", *args],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
+
+
+def _run_cli(*args: str, timeout: int = 180) -> subprocess.CompletedProcess:
+    proc = _run_cli_raw(*args, timeout=timeout)
     assert proc.returncode == 0, f"CLI failed ({proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     return proc
 
@@ -206,13 +212,7 @@ def test_cli_no_smart_no_amn_and_full_amn_modes():
     assert "Solver:       AeroMoE" in p_ns_amn.stdout
 
     # CLI --no-amn disables AeroMoE_Net everywhere
-    p_no_amn = subprocess.run(
-        [sys.executable, "-m", "swiftfoil", "-n", "8412", "-a", "-15.0", "-r", "3e6", "--no-smart", "--no-amn"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    p_no_amn = _run_cli_raw("-n", "8412", "-a", "-15.0", "-r", "3e6", "--no-smart", "--no-amn", timeout=120)
     assert p_no_amn.returncode != 0
     assert "AeroMoE" not in p_no_amn.stdout
 
@@ -226,13 +226,7 @@ def test_cli_no_smart_no_amn_and_full_amn_modes():
     assert p_full_cl.stdout.count("AeroMoE") >= 3
 
     # CLI rejects mutually exclusive --no-amn + --full-amn
-    p_conflict = subprocess.run(
-        [sys.executable, "-m", "swiftfoil", "-n", "8412", "-a", "5", "-r", "3e6", "--no-amn", "--full-amn"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    p_conflict = _run_cli_raw("-n", "8412", "-a", "5", "-r", "3e6", "--no-amn", "--full-amn", timeout=60)
     assert p_conflict.returncode != 0
     assert "--no-amn and --full-amn" in p_conflict.stderr
 
@@ -253,13 +247,7 @@ def test_cli_extended_solver_and_sweep_controls(tmp_path):
     p_iblnn = _run_cli("-n", "8412", "-a", "11.47", "-r", "3e6", "--no-smart", "--no-amn-fallback")
     assert "Solver:       IBL+NN" in p_iblnn.stdout
 
-    p_no_fb = subprocess.run(
-        [sys.executable, "-m", "swiftfoil", "-n", "8412", "-a", "-15.0", "-r", "3e6", "--no-smart", "--no-amn-fallback"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    p_no_fb = _run_cli_raw("-n", "8412", "-a", "-15.0", "-r", "3e6", "--no-smart", "--no-amn-fallback", timeout=120)
     assert p_no_fb.returncode != 0
     assert "AeroMoE" not in p_no_fb.stdout
 
@@ -297,13 +285,7 @@ def test_cli_extended_solver_and_sweep_controls(tmp_path):
         (["--relax", "2.5"], "--relax"),
         (["--rtol", "0"], "--rtol"),
     ]:
-        p_bad = subprocess.run(
-            [sys.executable, "-m", "swiftfoil", "-n", "0012", "-a", "2", *bad_flags],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        p_bad = _run_cli_raw("-n", "0012", "-a", "2", *bad_flags, timeout=60)
         assert p_bad.returncode != 0
         assert err_tok in p_bad.stderr
 
@@ -316,8 +298,43 @@ def test_cli_extended_solver_and_sweep_controls(tmp_path):
         "--sweep-order {auto,sequential,center-outward}",
         "--json-polar",
         "--summary",
+        "--sensitivities",
         "SOLVER MODES & ATTRIBUTION:",
     ):
         assert tok in p_help.stdout
+
+
+def test_cli_sensitivities_single_point_cst_and_sweep_warning(tmp_path):
+    """Verify --sensitivities prints flow/CST gradients, exports JSON payload, and warns on sweeps."""
+    sens_json = tmp_path / "cst_sens.json"
+    p_sens = _run_cli(
+        "--cst",
+        "0.18", "0.22", "0.16", "0.14",
+        "-0.18", "-0.12", "-0.10", "-0.05",
+        "-a", "4.0",
+        "-r", "1e6",
+        "--sensitivities",
+        "-e", str(sens_json),
+    )
+    for tok in (
+        "COUPLED ADJOINT SENSITIVITIES",
+        "d/dAlpha (/deg):",
+        "d/dRe:",
+        "d/dMach:",
+        "Upper dCl/dw:",
+        "Lower dCl/dw:",
+    ):
+        assert tok in p_sens.stdout
+
+    assert sens_json.exists()
+    data = json.loads(sens_json.read_text(encoding="utf-8"))
+    assert "sensitivities" in data
+    sens = data["sensitivities"]
+    assert sens["viscous"] is True
+    assert set(sens["alpha"].keys()) >= {"cl", "cd", "cm", "l_d"}
+    assert len(sens["cst_u"]["cl"]) == 4 and len(sens["cst_l"]["cl"]) == 4
+
+    p_swp = _run_cli("-n", "0012", "--aseq", "0", "2", "2", "-r", "1e6", "--sensitivities")
+    assert "[!] --sensitivities is currently supported for single-point analysis (-a / -c) only." in p_swp.stdout
 
 

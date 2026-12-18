@@ -73,6 +73,7 @@ def test_template_clone_isolation_and_single_modes():
             "xtr_upper": 1.0,
             "xtr_lower": 1.0,
             "adapt_cycles": 1,
+            "max_iter": 200,
             "continuation": False,
             "mode": "alpha",
             "target": 0.0,
@@ -301,9 +302,12 @@ def test_project_config_roundtrip_types():
         "amn_variant": "best",
         "smart_step": False,
         "max_iter": 120,
+        "timeout": 90.0,
         "newton_relax": 0.75,
         "rtol_preset": "1e-5 (Tight)",
         "use_gmres": False,
+        "enable_sensitivities": True,
+        "enable_normal_sensitivities": True,
         "cst_u_0": 0.19,
     }
     cfg = app.build_project_config(raw_state)
@@ -320,12 +324,20 @@ def test_project_config_roundtrip_types():
     assert restored["solver_strategy"] == "No AMN Fallback (IBL + IBL+NN)"
     assert restored["amn_tier"] == "256" and restored["amn_variant"] == "best"
     assert restored["smart_step"] is False and restored["use_gmres"] is False
+    assert restored["timeout"] == pytest.approx(90.0)
+    assert restored["enable_sensitivities"] is True
+    assert restored["enable_normal_sensitivities"] is True
     assert restored["newton_relax"] == pytest.approx(0.75)
     assert restored["rtol_preset"] == "1e-5 (Tight)"
     assert isinstance(restored["enable_flap"], bool) and restored["enable_flap"] is True
     assert restored["tu_val"] == pytest.approx(0.002)
     assert restored["ks_val"] == pytest.approx(0.0005)
     assert restored["cst_u_0"] == pytest.approx(0.19)
+
+    # Legacy rtol_preset value migrates cleanly to Default (1e-10)
+    migrated: dict = {}
+    app.apply_project_config(migrated, {"rtol_preset": "Auto (1e-4)"})
+    assert migrated["rtol_preset"] == "Default (1e-10)"
 
 
 def test_streamlit_apptest_single_sweep_and_comparison_workflows():
@@ -547,6 +559,76 @@ def test_solver_strategy_modes_newton_controls_and_help_view():
     assert any("SwiftFoil Documentation" in md.value for md in at.markdown)
 
 
+def test_app_aligned_defaults_and_sensitivities_workflow():
+    """Verify App defaults match Core/CLI defaults and Adjoint Sensitivities run cleanly in UI and backend."""
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file(str(REPO_ROOT / "app.py"), default_timeout=180)
+    at.run()
+    assert not at.exception
+
+    # Aligned defaults matching core.py & cli.py
+    ss = at.session_state
+    assert ss["naca_code"] == "0012"
+    assert ss["alpha_val"] == pytest.approx(0.0)
+    assert ss["re_val"] == pytest.approx(1.0e5)
+    assert ss["mach_val"] == pytest.approx(0.0)
+    assert ss["n_panels"] == 160
+    assert ss["ncrit"] == pytest.approx(9.0)
+    assert ss["xtr_u"] == pytest.approx(1.0)
+    assert ss["xtr_l"] == pytest.approx(1.0)
+    assert ss["max_iter"] == 150
+    assert ss["timeout"] == pytest.approx(180.0)
+    assert ss["newton_relax"] == pytest.approx(0.0)
+    assert ss["rtol_preset"] == "Default (1e-10)"
+    assert ss["use_gmres"] is True
+    assert ss["smart_step"] is True
+    assert ss["enable_sensitivities"] is False
+
+    # Backend run_single_analysis with sensitivities & normal sensitivity map
+    res_sens = app.run_single_analysis(
+        {
+            "cst_u": list(app.DEFAULT_CST_UPPER),
+            "cst_l": list(app.DEFAULT_CST_LOWER),
+            "n_panels": 120,
+            "viscous": True,
+            "ncrit": 9.0,
+            "xtr_upper": 1.0,
+            "xtr_lower": 1.0,
+            "continuation": False,
+            "mode": "alpha",
+            "target": 4.0,
+            "mach": 0.0,
+            "reynolds": 1.0e6,
+            "enable_sensitivities": True,
+            "enable_normal_sensitivities": True,
+        }
+    )
+    assert res_sens.glob.conv and not res_sens.post.is_neural_result
+    assert res_sens.param.niglob == 150
+    assert res_sens.param.timeout == pytest.approx(180.0)
+    sens = res_sens.post.sensitivities
+    assert sens is not None and sens["viscous"] is True
+    assert set(sens["alpha"].keys()) >= {"cl", "cd", "cm", "l_d"}
+    assert "re" in sens and "mach" in sens
+    assert len(sens["cst_u"]["cl"]) == 4 and len(sens["cst_l"]["cl"]) == 4
+    assert "normal" in sens and len(sens["normal"]["cl"]) == res_sens.foil.N
+
+    # Interactive UI checkbox for --sensitivities renders Adjoint Sensitivities metrics
+    at.radio(key="geom_source").set_value("CST Weights").run()
+    at.number_input(key="alpha_val").set_value(4.0)
+    at.number_input(key="re_val").set_value(1.0e6)
+    at.checkbox(key="enable_sensitivities").check().run()
+    at.checkbox(key="enable_normal_sensitivities").check().run()
+    at.button[-1].click().run()
+    assert not at.exception
+    assert not at.error
+    metric_labels = {m.label: m.value for m in at.metric}
+    assert "dCl / dAlpha" in metric_labels
+    assert "dCd / dAlpha" in metric_labels
+    assert "dCm / dAlpha" in metric_labels
+
+
 def test_streamlit_live_server_boots_cleanly():
     """Start headless Streamlit server briefly and confirm HTTP 200 on health endpoint."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -569,6 +651,8 @@ def test_streamlit_live_server_boots_cleanly():
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     try:
         health_url = f"http://127.0.0.1:{port}/_stcore/health"

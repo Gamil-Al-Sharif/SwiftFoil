@@ -324,6 +324,9 @@ PROFESSIONAL USAGE EXAMPLES:
 
   8. CST Airfoil Generation, Flap Deployment & Adaptive Refinement:
      %(prog)s --cst 0.1 0.2 0.2 0.1 -0.1 -0.2 -0.2 -0.1 --flap 0.75 10 -a 4 -r 1e6 --adapt 2 --plot
+
+  9. Coupled Adjoint Sensitivities (Alpha, Re, Mach, and CST Shape Gradients):
+     %(prog)s --cst 0.18 0.22 0.18 0.12 -0.18 -0.22 -0.18 -0.12 -a 4 -r 1e6 --sensitivities -e adj.json
   -------------------------------------------------------------------------
         """,
     )
@@ -593,6 +596,11 @@ PROFESSIONAL USAGE EXAMPLES:
         metavar=("X", "Z"),
         type=float,
         help="Calculate induced Off-Body Velocity [Vx, Vz] at a specific spatial coordinate.",
+    )
+    output_group.add_argument(
+        "--sensitivities",
+        action="store_true",
+        help="Compute discrete coupled adjoint gradients d(Cl, Cd, Cm, L/D)/d(alpha, Re, Mach, CST) on single-point solves.",
     )
     output_group.add_argument(
         "--plot",
@@ -1727,6 +1735,8 @@ def main() -> None:
             polar_results = run_sweep(foil, sweep_mode, sweep_vals, args, visc_flag)
         elapsed_sweep = time.perf_counter() - t_sweep
 
+        if args.sensitivities:
+            print_warning("--sensitivities is currently supported for single-point analysis (-a / -c) only.")
         if args.summary:
             _print_sweep_summary(polar_results, len(sweep_vals), elapsed_sweep)
         if args.polar:
@@ -1768,6 +1778,8 @@ def main() -> None:
         )
         elapsed_sweep = time.perf_counter() - t_sweep
 
+        if args.sensitivities:
+            print_warning("--sensitivities is currently supported for single-point analysis (-a / -c) only.")
         if args.summary:
             _print_sweep_summary(polar_results, total_pts, elapsed_sweep)
         if args.polar:
@@ -1889,6 +1901,46 @@ def main() -> None:
                 print(f"    Vx = {Vx:.6f}, Vz = {Vz:.6f}, |V| = {Vmag:.6f}")
             except Exception as e:
                 print_warning(f"Could not compute off-body velocity: {e}")
+
+        # Coupled Discrete Adjoint Sensitivities
+        if args.sensitivities:
+            if args.full_amn or getattr(foil.post, "is_neural_result", False):
+                print_warning(
+                    "Adjoint sensitivities require a converged physics IBL/Inviscid solution (unavailable for AeroMoE surrogate)."
+                )
+            else:
+                try:
+                    sens = foil.compute_sensitivities(include_flow=visc_flag)
+                    print_header("COUPLED ADJOINT SENSITIVITIES", char="-")
+                    ga = sens["alpha"]
+                    if visc_flag:
+                        print(
+                            f"  d/dAlpha (/deg): dCl={ga['cl']:+.6f} | dCd={ga['cd']:+.6f} | dCm={ga['cm']:+.6f}"
+                            + (f" | d(L/D)={ga['l_d']:+.4f}" if "l_d" in ga else "")
+                        )
+                        gre = sens["re"]
+                        gma = sens["mach"]
+                        print(
+                            f"  d/dRe:           dCl={gre['cl']:+.3e} | dCd={gre['cd']:+.3e} | dCm={gre['cm']:+.3e}"
+                        )
+                        print(
+                            f"  d/dMach:         dCl={gma['cl']:+.6f} | dCd={gma['cd']:+.6f} | dCm={gma['cm']:+.6f}"
+                        )
+                    else:
+                        print(
+                            f"  d/dAlpha (/deg): dCl={ga['cl']:+.6f} | dCm={ga['cm']:+.6f}"
+                        )
+                    if "cst_u" in sens and "cst_l" in sens:
+                        print("  CST Shape Gradients (w0..w3):")
+                        for label, blk in (("Upper", sens["cst_u"]), ("Lower", sens["cst_l"])):
+                            cl_s = ", ".join(f"{v:+.4f}" for v in blk["cl"])
+                            cd_s = ", ".join(f"{v:+.5f}" for v in blk["cd"])
+                            cm_s = ", ".join(f"{v:+.4f}" for v in blk["cm"])
+                            print(f"    {label} dCl/dw: [{cl_s}]")
+                            print(f"    {label} dCd/dw: [{cd_s}]")
+                            print(f"    {label} dCm/dw: [{cm_s}]")
+                except Exception as e:
+                    print_warning(f"Could not compute adjoint sensitivities: {e}")
 
         # Data Export & Plotting
         if args.export:

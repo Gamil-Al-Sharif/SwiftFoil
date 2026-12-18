@@ -4,7 +4,7 @@ Strict type hinting is utilized to ensure memory safety and maintainability.
 """
 
 import numpy as np
-from typing import List, Tuple, Optional, Any
+from typing import Any, Dict, List, Optional, Tuple
 from .geometry import (
     make_panels,
     mgeom_flap,
@@ -132,6 +132,7 @@ class Post:
         # GUI/CLI can display a warning when this is True
         self.is_neural_result: bool = False
         self.solver_source: str = "IBL"
+        self.sensitivities: Optional[Dict[str, Any]] = None
 
 
 class Param:
@@ -197,6 +198,10 @@ class SwiftFoil:
         self._exhausted_cliff_leaps: set = set()
         self._env_geo_cache = None
         self._env_geo_cache_sig = None
+        self._npanel_init: int = int(npanel)
+        self._cst_u = [float(w) for w in cst_u] if cst_u is not None else None
+        self._cst_l = [float(w) for w in cst_l] if cst_l is not None else None
+        self._flap_spec = None
 
         from .geometry import set_coords, naca_points, cst_points
 
@@ -1997,6 +2002,7 @@ class SwiftFoil:
 
     def geom_flap(self, xzhinge: np.ndarray, eta: float):
         self.geom.xzhinge = xzhinge
+        self._flap_spec = (np.array(xzhinge, dtype=np.float64).copy(), float(eta))
         mgeom_flap(self, xzhinge, eta)
 
     def geom_addcamber(self, zcamb: np.ndarray):
@@ -2004,6 +2010,12 @@ class SwiftFoil:
 
     def geom_derotate(self):
         mgeom_derotate(self)
+
+    def compute_sensitivities(self, **kwargs) -> Dict[str, Any]:
+        """Compute coupled aero-viscous adjoint gradients (Cl, Cd, Cm w.r.t. alpha, Re, Mach, CST)."""
+        from .adjoint import compute_sensitivities as _compute_sens
+
+        return _compute_sens(self, **kwargs)
 
     def run_alpha_sweep(
         self,

@@ -469,7 +469,10 @@ def spline_curvature(Xin: np.ndarray, N: int, Ufac: float, TEfac: float, stgt: n
         xq, wq = quadseg()
         sk = _integrate_curvature(s, PPfine['X'].c, PPfine['Y'].c, xq, wq, xyfine, xmin, xmax, Ufac, TEfac)
         sk += 2.0 * np.sum(sk) / nfine
-        s = interp1d(sk, s, kind='cubic')(np.linspace(np.min(sk), np.max(sk), N))
+        sk_t = np.linspace(np.min(sk), np.max(sk), N)
+        s = interp1d(sk, s, kind='cubic')(sk_t)
+        if np.any(np.diff(s) <= 1e-12):
+            s = PchipInterpolator(sk, PPfine['X'].x)(sk_t)
     else:
         s = stgt
         

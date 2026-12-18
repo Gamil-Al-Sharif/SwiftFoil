@@ -48,8 +48,13 @@ def _get_Mach2_njit(U: np.ndarray, Minf: float, KTl: float, Vinf: float, H0: flo
     """Calculates squared Mach number and its Jacobian."""
     if Minf > 0.0:
         uk, uk_u = _get_uk_njit(U[3], Minf, KTl, Vinf)
-        c2 = max((gam - 1.0) * (H0 - 0.5 * uk**2), 1e-6)
-        c2_uk = (gam - 1.0) * (-uk)
+        c2_raw = (gam - 1.0) * (H0 - 0.5 * uk**2)
+        if c2_raw > 1e-6:
+            c2 = c2_raw
+            c2_uk = (gam - 1.0) * (-uk)
+        else:
+            c2 = 1e-6
+            c2_uk = 0.0
         M2 = uk**2 / c2
         M2_uk = 2.0 * uk / c2 - M2 / c2 * c2_uk
         M2_U = np.array([0.0, 0.0, 0.0, M2_uk * uk_u])

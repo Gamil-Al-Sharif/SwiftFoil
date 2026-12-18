@@ -95,7 +95,7 @@ SOLVER_STRATEGIES = (
     "Full AeroMoE Surrogate (Fast)",
 )
 RTOL_PRESETS = {
-    "Auto (1e-4)": None,
+    "Default (1e-10)": None,
     "1e-5 (Tight)": 1e-5,
     "1e-6 (Ultra)": 1e-6,
     "1e-3 (Loose)": 1e-3,
@@ -143,7 +143,7 @@ def _apply_solver_controls(M: SwiftFoil, params: Dict[str, Any]) -> None:
     if "rtol" in params and params["rtol"] is not None:
         M.param.rtol = float(params["rtol"])
     else:
-        preset_rtol = RTOL_PRESETS.get(str(params.get("rtol_preset", "Auto (1e-4)")))
+        preset_rtol = RTOL_PRESETS.get(str(params.get("rtol_preset", "Default (1e-10)")))
         if preset_rtol is not None:
             M.param.rtol = float(preset_rtol)
 
@@ -163,7 +163,8 @@ def _configure_foil_params(M: SwiftFoil, params: Dict[str, Any], default_iter: i
     M.param.verb = 0
     M.param.doplot = False
     M.param.niglob = int(params.get("max_iter", default_iter))
-    M.param.timeout = params.get("timeout", None)
+    raw_timeout = params.get("timeout", 180.0)
+    M.param.timeout = 180.0 if raw_timeout is None else float(raw_timeout)
     _apply_solver_controls(M, params)
 
 
@@ -453,7 +454,7 @@ def run_single_analysis(
 ) -> SwiftFoil:
     """Solve a single operating point with Cl=0.0 bypass, continuation, and optional --adapt."""
     M = clone_geometry_template(_template_from_params(params))
-    _configure_foil_params(M, params, default_iter=200)
+    _configure_foil_params(M, params, default_iter=150)
 
     is_cl = params["mode"] == "cl"
     eff_target = _effective_target(params["target"], is_cl=is_cl)
@@ -537,6 +538,17 @@ def run_single_analysis(
             progress_callback(f"Adaptive Mesh Refinement ({adapt_cycles} cycles)...", 0.85)
         try:
             M.refine_panels_adaptive(max_cycles=adapt_cycles, tol=1e-3, use_pressure_gradient=True)
+        except Exception:
+            pass
+
+    if params.get("enable_sensitivities") and M.glob.conv and not getattr(M.post, "is_neural_result", False):
+        if progress_callback:
+            progress_callback("Computing Coupled Adjoint Sensitivities...", 0.92)
+        try:
+            M.compute_sensitivities(
+                include_flow=bool(M.oper.viscous),
+                include_normal=bool(params.get("enable_normal_sensitivities", False)),
+            )
         except Exception:
             pass
 
@@ -1117,6 +1129,71 @@ def plot_3d_wing(ar: float, taper_ratio: float) -> go.Figure:
     return fig
 
 
+def plot_cst_sensitivities(sens: Dict[str, Any]) -> Optional[go.Figure]:
+    """Render grouped bar chart of Cl, Cd, and Cm gradients w.r.t. 8 CST weights."""
+    cst_u = sens.get("cst_u") or {}
+    cst_l = sens.get("cst_l") or {}
+    u_cl = cst_u.get("cl")
+    l_cl = cst_l.get("cl")
+    if not u_cl or not l_cl:
+        return None
+    labels = [f"Upper w{i}" for i in range(len(u_cl))] + [f"Lower w{i}" for i in range(len(l_cl))]
+    dcl = list(u_cl) + list(l_cl)
+    dcd = list(cst_u.get("cd", [0.0] * len(u_cl))) + list(cst_l.get("cd", [0.0] * len(l_cl)))
+    dcm = list(cst_u.get("cm", [0.0] * len(u_cl))) + list(cst_l.get("cm", [0.0] * len(l_cl)))
+
+    fig = make_subplots(
+        rows=1,
+        cols=3,
+        subplot_titles=("dCl / dCST", "dCd / dCST", "dCm / dCST"),
+        horizontal_spacing=0.08,
+    )
+    fig.add_trace(go.Bar(x=labels, y=dcl, name="dCl/dw", marker_color="#00BFFF"), row=1, col=1)
+    fig.add_trace(go.Bar(x=labels, y=dcd, name="dCd/dw", marker_color="#FF4B4B"), row=1, col=2)
+    fig.add_trace(go.Bar(x=labels, y=dcm, name="dCm/dw", marker_color="#00CC96"), row=1, col=3)
+    set_plotly_layout(fig, "Coupled Adjoint Shape Sensitivities (8-Weight CST Basis)")
+    fig.update_layout(height=420, showlegend=False)
+    return fig
+
+
+def plot_normal_sensitivities(M: SwiftFoil, normal_sens: Dict[str, Any]) -> go.Figure:
+    """Render surface-normal adjoint gradient dJ/dn along upper and lower airfoil chord."""
+    x_coord = np.asarray(M.foil.x[0, :], dtype=float)
+    le_idx = int(np.argmin(x_coord))
+    upper_mask = np.arange(len(x_coord)) <= le_idx
+    lower_mask = np.arange(len(x_coord)) >= le_idx
+
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        subplot_titles=("Upper Surface dJ / dn", "Lower Surface dJ / dn"),
+        horizontal_spacing=0.10,
+    )
+    palette = {"cl": ("#00BFFF", "dCl/dn"), "cd": ("#FF4B4B", "dCd/dn"), "cm": ("#00CC96", "dCm/dn")}
+    for key, (color, label) in palette.items():
+        vals = normal_sens.get(key)
+        if not vals:
+            continue
+        arr = np.asarray(vals, dtype=float)
+        if len(arr) != len(x_coord):
+            continue
+        fig.add_trace(
+            go.Scatter(x=x_coord[upper_mask], y=arr[upper_mask], name=label, line=dict(color=color, width=2), legendgroup=key),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(x=x_coord[lower_mask], y=arr[lower_mask], name=label, line=dict(color=color, width=2, dash="dash"), legendgroup=key, showlegend=False),
+            row=1,
+            col=2,
+        )
+    fig.update_xaxes(title_text="x/c", row=1, col=1)
+    fig.update_xaxes(title_text="x/c", row=1, col=2)
+    set_plotly_layout(fig, "Outward Surface-Normal Sensitivity Map (dJ / dn)")
+    fig.update_layout(height=420)
+    return fig
+
+
 # ==============================================================================
 # 5. PROJECT CONFIGURATION SERIALIZATION (SAVE / LOAD)
 # ==============================================================================
@@ -1151,11 +1228,14 @@ CONFIG_WIDGET_KEYS = (
     "re_end",
     "re_step",
     "do_continuation",
+    "enable_sensitivities",
+    "enable_normal_sensitivities",
     "solver_strategy",
     "amn_tier",
     "amn_variant",
     "smart_step",
     "max_iter",
+    "timeout",
     "newton_relax",
     "rtol_preset",
     "use_gmres",
@@ -1163,7 +1243,15 @@ CONFIG_WIDGET_KEYS = (
 
 
 _INT_CONFIG_KEYS = {"n_panels", "adapt_cycles", "max_iter"}
-_BOOL_CONFIG_KEYS = {"enable_flap", "viscous", "do_continuation", "smart_step", "use_gmres"}
+_BOOL_CONFIG_KEYS = {
+    "enable_flap",
+    "viscous",
+    "do_continuation",
+    "enable_sensitivities",
+    "enable_normal_sensitivities",
+    "smart_step",
+    "use_gmres",
+}
 _STR_CONFIG_KEYS = {
     "geom_source",
     "naca_code",
@@ -1190,7 +1278,8 @@ _VALID_CHOICES = {
 _WIDGET_BOUNDS = {
     "n_panels": (60, 400),
     "adapt_cycles": (0, 5),
-    "max_iter": (20, 500),
+    "max_iter": (1, 500),
+    "timeout": (1.0, 3600.0),
     "newton_relax": (0.0, 2.0),
     "flap_hinge": (0.05, 0.95),
     "flap_def": (-40.0, 40.0),
@@ -1240,6 +1329,8 @@ def apply_project_config(state: Dict[str, Any], cfg: Dict[str, Any]) -> None:
             state[key] = bool(val)
         elif key in _STR_CONFIG_KEYS:
             sval = str(val)
+            if key == "rtol_preset" and sval == "Auto (1e-4)":
+                sval = "Default (1e-10)"
             if key in _VALID_CHOICES and sval not in _VALID_CHOICES[key]:
                 continue
             state[key] = sval
@@ -1306,7 +1397,7 @@ def _init_session_defaults() -> None:
         "geo_metrics_cache": {},
         "_loaded_cfg_sig": None,
         "geom_source": "NACA 4/5 Digit",
-        "naca_code": "2412",
+        "naca_code": "0012",
         "n_panels": 160,
         "enable_flap": False,
         "flap_hinge": 0.75,
@@ -1319,7 +1410,7 @@ def _init_session_defaults() -> None:
         "xtr_l": 1.0,
         "adapt_cycles": 0,
         "alpha_mode": "Single Point (Alpha)",
-        "alpha_val": 2.0,
+        "alpha_val": 0.0,
         "alpha_start": -4.0,
         "alpha_end": 15.0,
         "alpha_step": 1.0,
@@ -1329,18 +1420,21 @@ def _init_session_defaults() -> None:
         "mach_end": 0.4,
         "mach_step": 0.1,
         "re_mode": "Single Point (Reynolds)",
-        "re_val": 1.0e6,
+        "re_val": 1.0e5,
         "re_start": 5.0e5,
         "re_end": 3.0e6,
         "re_step": 5.0e5,
         "do_continuation": False,
+        "enable_sensitivities": False,
+        "enable_normal_sensitivities": False,
         "solver_strategy": SOLVER_STRATEGIES[0],
         "amn_tier": "512",
         "amn_variant": "swa",
         "smart_step": True,
         "max_iter": 150,
+        "timeout": 180.0,
         "newton_relax": 0.0,
-        "rtol_preset": "Auto (1e-4)",
+        "rtol_preset": "Default (1e-10)",
         "use_gmres": True,
     }
     for i, val in enumerate(DEFAULT_CST_UPPER):
@@ -1439,7 +1533,8 @@ SwiftFoil selects between exact coupled boundary-layer physics (`IBL`), neural b
 - **Capacity Tier (`--amn-tier`)**: `512` (default, highest single-model accuracy), `256`, `128` (fastest), or `ensemble`.
 - **Checkpoint Variant (`--amn-variant`)**: `swa` (default stochastic weight averaging), `npz`, or `best`.
 - **Smart Stepping (`--no-smart` disables)**: Uses closed-form aerodynamic envelope estimators (`alpha_0`, `dCl/dalpha`, `alpha_stall`) and `C^∞`-smoothed separation/slip-velocity kernels for reliable post-stall convergence.
-- **Newton Under-Relaxation (`--relax`)**: Leave at `0.0 (Auto)` for physics-guided adaptive relaxation (`0.30..0.95` based on `max(Hk)` and residual monotone ratio), or fix a value in `(0, 2]`.
+- **Newton Under-Relaxation (`--relax`)**: Leave at `0.0 (Default 0.7)` for core/adaptive relaxation (`0.7` base, adaptive `0.30..0.95` based on `max(Hk)` and residual ratio), or fix a value in `(0, 2]`.
+- **Shared Core/CLI Defaults**: `NACA 0012`, `160` panels, `alpha = 0.0°`, `Re = 1.0e5` (viscous), `Mach = 0.0`, `Ncrit = 9.0`, `Xtr = 1.0 / 1.0`, `max_iter = 150`, `timeout = 180 s`, `rtol = 1e-10`, GMRES fallback `On`.
 """
         )
 
@@ -1461,6 +1556,7 @@ SwiftFoil selects between exact coupled boundary-layer physics (`IBL`), neural b
 - **Airfoil Sources**: Standard NACA 4/5-digit profiles, 8-weight Class Shape Transformation (`CST(4,4)`), or custom coordinate files (Selig, Lednicer, MSES `.dat`/`.txt`).
 - **TE Flap Kinematics (`--flap X_HINGE DEF_DEG`)**: Smoothly deflects the trailing edge behind `x/c` and computes flap hinge moment coefficient `Ch`.
 - **Adaptive Mesh Refinement (`--adapt N`)**: Redistributes panels around high curvature and pressure recovery gradients after initial convergence.
+- **Coupled Adjoint Sensitivities (`--sensitivities`)**: Computes exact flow (`d/dAlpha`, `d/dRe`, `d/dMach`) and 8-weight CST shape gradients (plus optional surface-normal map `dJ/dn`) via the coupled adjoint linear system.
 - **Biot-Savart Probe (`--vel X Z`)**: Evaluates local velocity `(Vx, Vz)`, normalized speed `|V|/Vinf`, and off-body `Cp` anywhere around the airfoil.
 """
         )
@@ -1481,6 +1577,9 @@ python -m swiftfoil -n 0012 -a 6 -r 1e6 --no-amn --no-smart --relax 0.7 --rtol 1
 
 # Fast pure AeroMoE sweep with tier 128
 python -m swiftfoil -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --amn-variant best --summary
+
+# Single point with Coupled Adjoint flow + CST shape sensitivities + JSON export
+python -m swiftfoil --cst 0.18 0.22 0.16 0.14 -0.18 -0.12 -0.10 -0.05 -a 4 -r 1e6 --sensitivities -e adj.json
 ```
 """
         )
@@ -1624,10 +1723,23 @@ def render_app() -> None:
                 is_single_point = ("Single" in alpha_mode) and ("Single" in mach_mode) and ("Single" in re_mode)
                 do_continuation = False
                 adapt_cycles = 0
+                enable_sensitivities = False
+                enable_normal_sensitivities = False
                 if is_single_point:
                     adapt_cycles = st.number_input("Adaptive Mesh Cycles (--adapt)", 0, 5, step=1, key="adapt_cycles", help="Re-panel airfoil around pressure/curvature gradients after initial convergence.")
                     if alpha_mode == "Single Point (Alpha)":
                         do_continuation = st.checkbox("Deep Stall Continuation", key="do_continuation", help="Ramp alpha outward from 0° in viscous steps before solving deep angles.")
+                    enable_sensitivities = st.checkbox(
+                        "Compute Adjoint Sensitivities (--sensitivities)",
+                        key="enable_sensitivities",
+                        help="Compute coupled adjoint derivatives d(Cl,Cd,Cm)/d(Alpha,Re,Mach,CST) after IBL convergence.",
+                    )
+                    if enable_sensitivities:
+                        enable_normal_sensitivities = st.checkbox(
+                            "Include Surface Normal Map (dJ/dn)",
+                            key="enable_normal_sensitivities",
+                            help="Also evaluate surface-normal shape sensitivities d(Cl,Cd,Cm)/dn along upper and lower contours.",
+                        )
 
                 with st.expander("🔧 Solver & AeroMoE Controls", expanded=False):
                     solver_strategy = st.selectbox(
@@ -1641,11 +1753,12 @@ def render_app() -> None:
                     amn_variant = n2.selectbox("AMN Variant", ["swa", "npz", "best"], key="amn_variant", help="Checkpoint variant (default swa).")
                     smart_step = st.checkbox("Smart Stepping & Continuation", key="smart_step", help="Uncheck to disable smart continuation/envelope stepping (equivalent to --no-smart).")
                     n3, n4 = st.columns(2)
-                    max_iter = n3.number_input("Max Newton Iter", 20, 500, step=10, key="max_iter")
-                    newton_relax = n4.number_input("Relax (0=Auto)", 0.0, 2.0, step=0.05, format="%.2f", key="newton_relax", help="0.0 uses adaptive Hk/residual relaxation; >0 fixes under-relaxation factor.")
+                    max_iter = n3.number_input("Max Newton Iter", 1, 500, step=10, key="max_iter")
+                    newton_relax = n4.number_input("Relax (0=Default 0.7)", 0.0, 2.0, step=0.05, format="%.2f", key="newton_relax", help="0.0 keeps core/CLI default (0.7 base / adaptive Hk relaxation); >0 fixes under-relaxation factor.")
                     n5, n6 = st.columns(2)
                     rtol_preset = n5.selectbox("Residual Tol", list(RTOL_PRESETS.keys()), key="rtol_preset")
-                    use_gmres = n6.checkbox("GMRES Fallback", key="use_gmres", help="Allow GMRES linear-solver fallback inside coupled Newton updates.")
+                    timeout = n6.number_input("Timeout (s)", 1.0, 3600.0, step=10.0, key="timeout", help="Wall-clock Newton solver timeout per point (CLI default 180s).")
+                    use_gmres = st.checkbox("GMRES Fallback", key="use_gmres", help="Allow GMRES linear-solver fallback inside coupled Newton updates.")
 
             # Populate export settings JSON from live state
             live_cfg = build_project_config(dict(st.session_state))
@@ -1688,6 +1801,7 @@ def render_app() -> None:
             "xtr_upper": xtr_u,
             "xtr_lower": xtr_l,
             "max_iter": max_iter,
+            "timeout": timeout,
             "newton_relax": newton_relax,
             "rtol_preset": rtol_preset,
             "use_gmres": use_gmres,
@@ -1696,6 +1810,8 @@ def render_app() -> None:
             "amn_variant": amn_variant,
             "smart_step": smart_step,
             "continuation": do_continuation,
+            "enable_sensitivities": enable_sensitivities,
+            "enable_normal_sensitivities": enable_normal_sensitivities,
             "adapt_cycles": adapt_cycles,
             "alpha_mode": alpha_mode,
             "mach_mode": mach_mode,
@@ -1802,8 +1918,15 @@ def render_app() -> None:
                 )
                 st.success("Saved!")
 
-            tab1, tab2, tab3, tab4, tab5 = st.tabs(
-                ["📊 Pressure Distribution", "🌊 Boundary Layer", "📐 Geometry & Flow Probe", "✈️ 3D Wing Estimation", "📋 Data & Export"]
+            tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+                [
+                    "📊 Pressure Distribution",
+                    "🌊 Boundary Layer",
+                    "📐 Geometry & Flow Probe",
+                    "✈️ 3D Wing Estimation",
+                    "📋 Data & Export",
+                    "🎯 Adjoint Sensitivities",
+                ]
             )
             with tab1:
                 st.plotly_chart(plot_cp_distribution(M), width="stretch")
@@ -1854,6 +1977,92 @@ def render_app() -> None:
                 d2.download_button("📥 Download Nodes JSON", data=df_nodal.to_json(orient="records", indent=2), file_name=f"{M.geom.name}_nodes.json", mime="application/json")
                 d3.download_button("📄 Download HTML Report", data=build_html_report_string(run_name, df_nodal.head(30)), file_name=f"{M.geom.name}_report.html", mime="text/html")
                 st.dataframe(df_nodal, width="stretch")
+            with tab6:
+                sens = getattr(M.post, "sensitivities", None)
+                if getattr(M.post, "is_neural_result", False):
+                    st.info("Coupled adjoint sensitivities are unavailable when the pure AeroMoE neural surrogate is active (run in IBL or `--no-amn-fallback` mode).")
+                elif sens is None:
+                    st.info("Enable **Compute Adjoint Sensitivities (--sensitivities)** under Execution Configuration before executing a Single-Point run to compute coupled flow and CST shape gradients.")
+                else:
+                    st.markdown("### Coupled Adjoint Operating-Point Gradients")
+                    flow_rows = []
+                    alpha_g = sens.get("alpha", {})
+                    if alpha_g:
+                        flow_rows.append(
+                            {
+                                "Parameter": "Alpha (1/deg)",
+                                "dCl/dp": float(alpha_g.get("cl", 0.0)),
+                                "dCd/dp": float(alpha_g.get("cd", 0.0)),
+                                "dCm/dp": float(alpha_g.get("cm", 0.0)),
+                                "d(L/D)/dp": float(alpha_g.get("l_d", 0.0)),
+                            }
+                        )
+                        scols = st.columns(4)
+                        scols[0].metric("dCl / dAlpha", f"{alpha_g.get('cl', 0.0):+.5f} /°")
+                        scols[1].metric("dCd / dAlpha", f"{alpha_g.get('cd', 0.0):+.6f} /°")
+                        scols[2].metric("dCm / dAlpha", f"{alpha_g.get('cm', 0.0):+.5f} /°")
+                        scols[3].metric("d(L/D) / dAlpha", f"{alpha_g.get('l_d', 0.0):+.3f} /°")
+                    if "mach" in sens:
+                        mg = sens["mach"]
+                        flow_rows.append(
+                            {
+                                "Parameter": "Mach",
+                                "dCl/dp": float(mg.get("cl", 0.0)),
+                                "dCd/dp": float(mg.get("cd", 0.0)),
+                                "dCm/dp": float(mg.get("cm", 0.0)),
+                                "d(L/D)/dp": np.nan,
+                            }
+                        )
+                    if "re" in sens:
+                        rg = sens["re"]
+                        flow_rows.append(
+                            {
+                                "Parameter": "Reynolds",
+                                "dCl/dp": float(rg.get("cl", 0.0)),
+                                "dCd/dp": float(rg.get("cd", 0.0)),
+                                "dCm/dp": float(rg.get("cm", 0.0)),
+                                "d(L/D)/dp": np.nan,
+                            }
+                        )
+                    if flow_rows:
+                        st.dataframe(pd.DataFrame(flow_rows), width="stretch", hide_index=True)
+
+                    cst_fig = plot_cst_sensitivities(sens)
+                    if cst_fig is not None:
+                        st.plotly_chart(cst_fig, width="stretch")
+                        cst_u = sens.get("cst_u", {})
+                        cst_l = sens.get("cst_l", {})
+                        cst_rows = []
+                        for i in range(len(cst_u.get("cl", []))):
+                            cst_rows.append(
+                                {
+                                    "Mode": f"Upper w{i}",
+                                    "dCl/dw": float(cst_u["cl"][i]),
+                                    "dCd/dw": float(cst_u["cd"][i]),
+                                    "dCm/dw": float(cst_u["cm"][i]),
+                                }
+                            )
+                        for i in range(len(cst_l.get("cl", []))):
+                            cst_rows.append(
+                                {
+                                    "Mode": f"Lower w{i}",
+                                    "dCl/dw": float(cst_l["cl"][i]),
+                                    "dCd/dw": float(cst_l["cd"][i]),
+                                    "dCm/dw": float(cst_l["cm"][i]),
+                                }
+                            )
+                        if cst_rows:
+                            st.dataframe(pd.DataFrame(cst_rows), width="stretch", hide_index=True)
+
+                    if "normal" in sens:
+                        st.plotly_chart(plot_normal_sensitivities(M, sens["normal"]), width="stretch")
+
+                    st.download_button(
+                        "📥 Download Sensitivities JSON",
+                        data=json.dumps(sens, indent=2),
+                        file_name=f"{M.geom.name}_sensitivities.json",
+                        mime="application/json",
+                    )
 
         elif st.session_state.last_mode == "sweep" and st.session_state.sweep_df is not None:
             df = st.session_state.sweep_df

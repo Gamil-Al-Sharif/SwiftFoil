@@ -686,7 +686,16 @@ def update_state(M: SwiftFoil):
     M.oper.alpha += omega * M.glob.dalpha
 
     if M.param.Minf > 0.0:
-        max_ue = np.sqrt(2.0 * M.param.H0) * 0.95
+        # Invert Karman-Tsien speed law for uk <= 0.90*sqrt(2*H0) so c^2 stays strictly positive
+        uk_max = np.sqrt(2.0 * M.param.H0) * 0.90
+        KTl = float(M.param.KTl)
+        vinf = max(float(M.param.Vinf), 1e-12)
+        if KTl > 1e-12:
+            qa = KTl * uk_max / (vinf * vinf)
+            b = 1.0 - KTl
+            max_ue = 2.0 * uk_max / (b + np.sqrt(b * b + 4.0 * qa * uk_max))
+        else:
+            max_ue = uk_max
         M.glob.U[3, :] = np.clip(M.glob.U[3, :], -max_ue, max_ue)
     # Issue 7 fix: Vectorized Hk post-update bounds correction.
     # Note: Removed unphysical RFOIL Hkmax limiter (10.0) which incorrectly
@@ -2652,6 +2661,32 @@ def update_transition(M: SwiftFoil):
         ilam = march_amplification(M, si)
         ilam = max(0, min(N - 1, ilam))
 
+        # When march_amplification freezes on an unsolvable transition interval whose
+        # actual coupled (U1, U2) amplification cannot reach ncrit at x2, advance by 1 station.
+        if (
+            ilam == ilam0
+            and 0 <= ilam0 < N - 2
+            and (xi_trip >= 1e29 or xi[ilam0 + 1] < xi_trip)
+            and M.glob.U[2, Is[ilam0]] < M.param.ncrit - 0.5
+            and (M.param.Minf >= 0.4 or M.glob.U[2, Is[ilam0 + 1]] >= 0.30)
+        ):
+            g1, g2 = Is[ilam0], Is[ilam0 + 1]
+            dx_tr = float(xi[ilam0 + 1] - xi[ilam0])
+            if dx_tr > 1e-12:
+                p = M.param
+                d1, _ = _get_damp_njit(
+                    M.glob.U[:, g1], p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, p.ncrit
+                )
+                Ut_chk = M.glob.U[:, g2].copy()
+                Ut_chk[2] = p.ncrit
+                d2, _ = _get_damp_njit(
+                    Ut_chk, p.Minf, p.KTl, p.Vinf, p.H0, p.gam, p.rho0, p.mu0, p.Tsrat, p.ncrit
+                )
+                n_end = float(M.glob.U[2, g1]) + 0.5 * dx_tr * (d1 + d2)
+                if n_end < p.ncrit - 0.05:
+                    ilam = ilam0 + 1
+                    sa[ilam] = min(max(n_end, float(M.glob.U[2, g1])), p.ncrit - 0.1)
+
         if ilam < ilam0:
             # Forced trip shifted upstream due to stagnation movement must always update
             forced_upstream = (xi_trip < 1e29) and (xi[ilam0] >= xi_trip)
@@ -2708,6 +2743,8 @@ def update_transition(M: SwiftFoil):
                 M.glob.U[2, Is[ilam + 1:]] = sa[ilam + 1:]
                 M.vsol.turb[Is[ilam + 1:]] = True
             M.vsol.turb[Is[:ilam + 1]] = False
+            if ilam == ilam0 + 1 and sa[ilam] > M.glob.U[2, Is[ilam]]:
+                M.glob.U[2, Is[ilam]] = sa[ilam]
 
 
 

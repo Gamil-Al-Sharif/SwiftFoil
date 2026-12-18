@@ -557,11 +557,14 @@ def export_results(M: SwiftFoil, filepath: str):
 
     # 3. Write to Disk
     if ext == 'json':
+        payload = {
+            "globals": globals_data,
+            "distributions": dist_data,
+        }
+        if getattr(M.post, "sensitivities", None) is not None:
+            payload["sensitivities"] = M.post.sensitivities
         with open(filepath, 'w') as f:
-            json.dump({
-                "globals": globals_data,
-                "distributions": dist_data
-            }, f, indent=4)
+            json.dump(payload, f, indent=4)
             
     elif ext == 'csv':
         with open(filepath, 'w', newline='') as f:
