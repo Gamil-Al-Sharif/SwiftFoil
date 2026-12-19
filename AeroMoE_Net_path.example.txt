@@ -1,0 +1,10 @@
+# Copy this file to AeroMoE_Net_path.txt (gitignored) and replace the line below
+# with the absolute path to your local AeroMoE_Net checkout.
+# SwiftFoil discovers AeroMoE_Net in this order:
+#   1. Installed `aeromoe-net` Python package (`pip install -e ".[amn]"`)
+#   2. Local `AeroMoE_Net_path.txt` in the repo root or current working directory
+#   3. Sibling `../AeroMoE_Net/` checkout
+# Leave unset (or pass `--no-amn`) to run SwiftFoil in standalone Pure-IBL mode.
+# Example (Windows): C:\path\to\AeroMoE_Net
+# Example (Linux/macOS): /path/to/AeroMoE_Net
+/path/to/AeroMoE_Net

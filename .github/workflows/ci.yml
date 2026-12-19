@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  verify:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    env:
+      PYTHONUTF8: "0"
+      MPLBACKEND: Agg
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install SwiftFoil (dev extras)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Verify package import & metadata
+        run: |
+          python -c "import swiftfoil; print('version:', swiftfoil.__version__, 'exports:', swiftfoil.__all__)"
+
+      - name: Verify CLI --help (PYTHONUTF8=0)
+        run: |
+          python -m swiftfoil --help
+          swiftfoil --help
+
+      - name: Run analytical Jacobian tests
+        run: |
+          python -m pytest tests/test_jacobians.py -v

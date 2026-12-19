@@ -4,24 +4,55 @@ __pycache__/
 *$py.class
 *.nbc
 *.nbi
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
 
 # Pytest & benchmarks
 .pytest_cache/
 .benchmarks/
 .coverage
+coverage.xml
 htmlcov/
 
-# Scratch logs & archives
+# Scratch logs, archives, and temporary files
 *.log
 *.rar
+*.zip
+*.tmp
+*.bak
 
-# Packaging metadata
+# Packaging metadata & build artifacts
 *.egg-info/
+.eggs/
 build/
 dist/
+
+# IDE & OS metadata
+# Note: if .vscode/settings.json is already tracked, untrack it with:
+#   git rm --cached .vscode/settings.json
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local machine configuration & secrets
+# Copy AeroMoE_Net_path.example.txt to AeroMoE_Net_path.txt locally.
+# Note: if AeroMoE_Net_path.txt is already tracked, untrack it with:
+#   git rm --cached AeroMoE_Net_path.txt
+AeroMoE_Net_path.txt
+.env
+.env.*
+.streamlit/secrets.toml
 
 # Large local datasets, reference PDFs, and external XFOIL binary
 /work_data/*.npz
 /*.pdf
 /xfoil.exe
-
+/xfoil

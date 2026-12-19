@@ -1,0 +1,23 @@
+# SwiftFoil core runtime dependencies (matches [project.dependencies] in pyproject.toml)
+numpy>=1.24
+scipy>=1.10
+numba>=0.58
+matplotlib>=3.7
+colorama>=0.4
+
+# -----------------------------------------------------------------------------
+# Optional extras (preferred: install via `pip install -e ".[<extra>]"`)
+# -----------------------------------------------------------------------------
+# Interactive Streamlit web dashboard (`pip install -e ".[app]"`)
+# streamlit>=1.35
+# plotly>=5.18
+# pandas>=2.0
+#
+# Automated test suite (`pip install -e ".[dev]"`)
+# pytest>=8.0
+#
+# Offline HDF5 research scripts in scripts/ (`pip install -e ".[scripts]"`)
+# h5py>=3.9
+#
+# Optional external AeroMoE_Net initializer (`pip install -e ".[amn]"`)
+# aeromoe-net @ git+https://github.com/Gamil-Al-Sharif/AeroMoE_Net.git

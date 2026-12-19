@@ -6,7 +6,44 @@ build-backend = "setuptools.build_meta"
 name = "swiftfoil"
 version = "1.0.0"
 description = "Fast coupled inviscid/viscous airfoil panel & integral boundary layer solver (XFOIL-parity Python + Numba engine)."
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
+authors = [
+    { name = "Gamil Abdullah Al-Sharif", email = "mely104haja@gmail.com" },
+    { name = "Yahya Abdullah Al-Wazir", email = "mely104haja@gmail.com" },
+]
+maintainers = [
+    { name = "Gamil Abdullah Al-Sharif", email = "mely104haja@gmail.com" },
+    { name = "Yahya Abdullah Al-Wazir", email = "mely104haja@gmail.com" },
+]
+keywords = [
+    "aerodynamics",
+    "airfoil",
+    "panel-method",
+    "integral-boundary-layer",
+    "ibl",
+    "xfoil",
+    "mfoil",
+    "numba",
+    "adjoint",
+    "cfd",
+    "streamlit",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
@@ -20,14 +57,23 @@ app = [
     "streamlit>=1.35",
     "plotly>=5.18",
     "pandas>=2.0",
-    "pillow>=10.0",
 ]
 dev = [
     "pytest>=8.0",
 ]
+scripts = [
+    "h5py>=3.9",
+]
 amn = [
     "aeromoe-net @ git+https://github.com/Gamil-Al-Sharif/AeroMoE_Net.git",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Gamil-Al-Sharif/SwiftFoil"
+Repository = "https://github.com/Gamil-Al-Sharif/SwiftFoil"
+Documentation = "https://github.com/Gamil-Al-Sharif/SwiftFoil/blob/master/docs/INDEX.md"
+Issues = "https://github.com/Gamil-Al-Sharif/SwiftFoil/issues"
+Changelog = "https://github.com/Gamil-Al-Sharif/SwiftFoil/blob/master/CHANGELOG.md"
 
 [project.scripts]
 swiftfoil = "swiftfoil.cli:main"

@@ -1,0 +1,46 @@
+MIT License
+
+Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+Third-Party Attributions & External Tool Notices
+===============================================================================
+
+1. mfoil.py (MIT License)
+   Copyright (C) 2023 Krzysztof J. Fidkowski
+   Source: https://websites.umich.edu/~kfid/codes.html
+   SwiftFoil's inviscid panel method, integral boundary layer formulation,
+   geometry handling, and viscous/postprocessing core were adapted and
+   refactored from mfoil.py (v 2023-06-28) for performance (Numba JIT),
+   modularity, continuation stability, and coupled adjoint sensitivities.
+
+2. AeroMoE_Net (Optional External Companion Package)
+   AeroMoE_Net is NOT bundled in this repository. It is an optional external
+   neural initializer/surrogate discovered at runtime via the installed
+   `aeromoe-net` package, a local `AeroMoE_Net_path.txt` file, or a sibling
+   `../AeroMoE_Net/` checkout. SwiftFoil runs fully standalone in Pure-IBL
+   mode (`--no-amn` or automatically when AeroMoE_Net is not installed).
+
+3. XFOIL 6.99 (External Reference Tool)
+   Developed by Mark Drela and Harold Youngren (Massachusetts Institute of
+   Technology). XFOIL 6.99 is NOT distributed in or linked by SwiftFoil; it is
+   invoked strictly as an external standalone reference executable during
+   optional comparison benchmarking (`run_xfoil_benchmark.py`).

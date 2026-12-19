@@ -2,7 +2,7 @@
 ==============================================================================
 FILE: run_xfoil_benchmark.py
 PROJECT: SwiftFoil — High-Performance Coupled Aerodynamic Solver
-DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazer
+DEVELOPER: Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
 DEPARTMENT: Mechanical Engineering, Sana'a, Yemen
 CONTACT: mely104haja@gmail.com
 ==============================================================================
@@ -47,7 +47,9 @@ XFOIL_EXE = (
     else (shutil.which("xfoil") or "xfoil")
 )
 PLOTS_DIR = REPO_ROOT / "comparison_plots"
-REPORT_PATH = REPO_ROOT / "XFOIL_COMPARISON.md"
+DOCS_REPORT_PATH = REPO_ROOT / "docs" / "XFOIL_COMPARISON.md"
+ROOT_REPORT_PATH = REPO_ROOT / "XFOIL_COMPARISON.md"
+REPORT_PATH = DOCS_REPORT_PATH
 RESULTS_JSON = REPO_ROOT / "xfoil_benchmark_results.json"
 
 
@@ -465,31 +467,60 @@ def compute_stats(
     paired_phys = [t for t in t_list if t in xf_map and t in sf_map and not sf_map[t].get("is_neural", False)]
     paired_all = [t for t in t_list if t in xf_map and t in sf_map]
 
+    def _solver_counts(keys: List[float]) -> Dict[str, int]:
+        counts = {"IBL": 0, "IBL+NN": 0, "AeroMoE": 0, "other": 0}
+        for k in keys:
+            s = str(sf_map[k].get("solver", ""))
+            if s == "IBL":
+                counts["IBL"] += 1
+            elif s == "IBL+NN":
+                counts["IBL+NN"] += 1
+            elif s == "AeroMoE" or sf_map[k].get("is_neural", False):
+                counts["AeroMoE"] += 1
+            else:
+                counts["other"] += 1
+        return counts
+
     def _err_block(keys: List[float]) -> Dict[str, Any]:
         if not keys:
-            return {"n": 0, "mae_cl": None, "rmse_cl": None, "mae_cd_cnt": None, "mae_cm": None, "mae_xtu": None, "mae_xtl": None, "mae_alpha": None}
-        cl_err = [abs(sf_map[k]["cl"] - xf_map[k]["cl"]) for k in keys]
-        cd_cnt = [abs(sf_map[k]["cd"] - xf_map[k]["cd"]) * 1e4 for k in keys]
-        cm_err = [abs(sf_map[k]["cm"] - xf_map[k]["cm"]) for k in keys]
-        xtu_err = [abs(sf_map[k]["xt_up"] - xf_map[k]["xt_up"]) for k in keys]
-        xtl_err = [abs(sf_map[k]["xt_lo"] - xf_map[k]["xt_lo"]) for k in keys]
-        a_err = [abs(sf_map[k]["alpha"] - xf_map[k]["alpha"]) for k in keys]
+            return {
+                "n": 0,
+                "mae_cl": None, "rmse_cl": None,
+                "mae_cd_cnt": None, "rmse_cd_cnt": None,
+                "mae_cm": None, "rmse_cm": None,
+                "mae_xtu": None, "rmse_xtu": None,
+                "mae_xtl": None, "rmse_xtl": None,
+                "mae_alpha": None, "rmse_alpha": None,
+            }
+        cl_err = np.asarray([sf_map[k]["cl"] - xf_map[k]["cl"] for k in keys], dtype=float)
+        cd_cnt = np.asarray([(sf_map[k]["cd"] - xf_map[k]["cd"]) * 1e4 for k in keys], dtype=float)
+        cm_err = np.asarray([sf_map[k]["cm"] - xf_map[k]["cm"] for k in keys], dtype=float)
+        xtu_err = np.asarray([sf_map[k]["xt_up"] - xf_map[k]["xt_up"] for k in keys], dtype=float)
+        xtl_err = np.asarray([sf_map[k]["xt_lo"] - xf_map[k]["xt_lo"] for k in keys], dtype=float)
+        a_err = np.asarray([sf_map[k]["alpha"] - xf_map[k]["alpha"] for k in keys], dtype=float)
         return {
             "n": len(keys),
-            "mae_cl": float(np.mean(cl_err)),
-            "rmse_cl": float(np.sqrt(np.mean(np.square(cl_err)))),
-            "mae_cd_cnt": float(np.mean(cd_cnt)),
-            "mae_cm": float(np.mean(cm_err)),
-            "mae_xtu": float(np.mean(xtu_err)),
-            "mae_xtl": float(np.mean(xtl_err)),
-            "mae_alpha": float(np.mean(a_err)),
+            "mae_cl": float(np.mean(np.abs(cl_err))),
+            "rmse_cl": float(np.sqrt(np.mean(cl_err ** 2))),
+            "mae_cd_cnt": float(np.mean(np.abs(cd_cnt))),
+            "rmse_cd_cnt": float(np.sqrt(np.mean(cd_cnt ** 2))),
+            "mae_cm": float(np.mean(np.abs(cm_err))),
+            "rmse_cm": float(np.sqrt(np.mean(cm_err ** 2))),
+            "mae_xtu": float(np.mean(np.abs(xtu_err))),
+            "rmse_xtu": float(np.sqrt(np.mean(xtu_err ** 2))),
+            "mae_xtl": float(np.mean(np.abs(xtl_err))),
+            "rmse_xtl": float(np.sqrt(np.mean(xtl_err ** 2))),
+            "mae_alpha": float(np.mean(np.abs(a_err))),
+            "rmse_alpha": float(np.sqrt(np.mean(a_err ** 2))),
         }
 
+    sf_all_keys = [t for t in t_list if t in sf_map]
     return {
         "n_req": n_req,
         "xf_conv": xf_conv,
         "sf_phys_conv": sf_phys,
         "sf_total_conv": sf_total,
+        "solver_counts": _solver_counts(sf_all_keys),
         "phys": _err_block(paired_phys),
         "all": _err_block(paired_all),
     }
@@ -560,9 +591,54 @@ def _restore_float_keys(results: Dict[str, Any]) -> Dict[str, Any]:
     return results
 
 
+def _collect_metadata() -> Dict[str, Any]:
+    """Collect reproducible run metadata without leaking user-specific filesystem paths."""
+    import datetime as _dt
+    import numba as _numba
+    import scipy as _scipy
+    import swiftfoil as _sf
+    from swiftfoil.neural_init import is_aeromoe_available
+
+    git_commit = "unknown"
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip() or "unknown"
+    except Exception:
+        pass
+
+    return {
+        "timestamp_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "git_commit": git_commit,
+        "swiftfoil_version": str(getattr(_sf, "__version__", "1.0.0")),
+        "python_version": platform.python_version(),
+        "os_platform": platform.platform(),
+        "numpy_version": np.__version__,
+        "scipy_version": _scipy.__version__,
+        "numba_version": _numba.__version__,
+        "matplotlib_version": matplotlib.__version__,
+        "xfoil_version": "6.99",
+        "xfoil_binary": Path(XFOIL_EXE).name,
+        "aeromoe_available": bool(is_aeromoe_available()),
+        "solver_mode": "hybrid (default: allow_amn=True, no_smart=False, AeroMoE_Net preseed/fallback when available)",
+        "npanel": 160,
+    }
+
+
 def run_all_benchmarks() -> Dict[str, Any]:
     warmup_swiftfoil()
-    data: Dict[str, Any] = {"suite_a": {}, "suite_b": {}, "suite_c": {}, "suite_d": {}, "suite_e": {}, "suite_f": {}}
+    data: Dict[str, Any] = {
+        "metadata": _collect_metadata(),
+        "suite_a": {},
+        "suite_b": {},
+        "suite_c": {},
+        "suite_d": {},
+        "suite_e": {},
+        "suite_f": {},
+    }
 
     # ------------------------------------------------------------------
     # SUITE A: 10 Diverse Airfoil Families (Re=1e6, Mach=0.0, Ncrit=9)
@@ -1008,92 +1084,391 @@ def _fmt(v: Optional[float], spec: str = ".4f", scale: float = 1.0) -> str:
     return format(v * scale, spec)
 
 
+def _compute_pair_metrics(pairs: List[Tuple[dict, dict]]) -> Dict[str, Any]:
+    """Compute exact pooled MAE and RMSE over matched (sf_row, xf_row) pairs."""
+    if not pairs:
+        return {
+            "n": 0,
+            "mae_cl": None, "rmse_cl": None,
+            "mae_cd_cnt": None, "rmse_cd_cnt": None,
+            "mae_cm": None, "rmse_cm": None,
+            "mae_xtu": None, "rmse_xtu": None,
+            "mae_xtl": None, "rmse_xtl": None,
+            "mae_alpha": None, "rmse_alpha": None,
+        }
+    cl_e = np.asarray([s["cl"] - x["cl"] for s, x in pairs], dtype=float)
+    cd_e = np.asarray([(s["cd"] - x["cd"]) * 1e4 for s, x in pairs], dtype=float)
+    cm_e = np.asarray([s["cm"] - x["cm"] for s, x in pairs], dtype=float)
+    xtu_e = np.asarray([s["xt_up"] - x["xt_up"] for s, x in pairs], dtype=float)
+    xtl_e = np.asarray([s["xt_lo"] - x["xt_lo"] for s, x in pairs], dtype=float)
+    a_e = np.asarray([s["alpha"] - x["alpha"] for s, x in pairs], dtype=float)
+    return {
+        "n": len(pairs),
+        "mae_cl": float(np.mean(np.abs(cl_e))),
+        "rmse_cl": float(np.sqrt(np.mean(cl_e ** 2))),
+        "mae_cd_cnt": float(np.mean(np.abs(cd_e))),
+        "rmse_cd_cnt": float(np.sqrt(np.mean(cd_e ** 2))),
+        "mae_cm": float(np.mean(np.abs(cm_e))),
+        "rmse_cm": float(np.sqrt(np.mean(cm_e ** 2))),
+        "mae_xtu": float(np.mean(np.abs(xtu_e))),
+        "rmse_xtu": float(np.sqrt(np.mean(xtu_e ** 2))),
+        "mae_xtl": float(np.mean(np.abs(xtl_e))),
+        "rmse_xtl": float(np.sqrt(np.mean(xtl_e ** 2))),
+        "mae_alpha": float(np.mean(np.abs(a_e))),
+        "rmse_alpha": float(np.sqrt(np.mean(a_e ** 2))),
+    }
+
+
+def _collect_group_stats(entries: Sequence[dict]) -> Dict[str, Any]:
+    """Aggregate convergence, solver breakdown, runtime, and exact pooled error metrics."""
+    n_req = n_xf = n_sf_phys = n_sf_tot = 0
+    sf_ms = xf_ms = 0.0
+    solver_counts = {"IBL": 0, "IBL+NN": 0, "AeroMoE": 0, "other": 0}
+    phys_pairs: List[Tuple[dict, dict]] = []
+    all_pairs: List[Tuple[dict, dict]] = []
+
+    for e in entries:
+        st = e["stats"]
+        n_req += st["n_req"]
+        n_xf += st["xf_conv"]
+        n_sf_phys += st["sf_phys_conv"]
+        n_sf_tot += st["sf_total_conv"]
+        sf_ms += float(e.get("sf_ms", 0.0))
+        xf_ms += float(e.get("xf_ms", 0.0))
+        sf_m, xf_m = e["sf"], e["xf"]
+        for k, srow in sf_m.items():
+            sname = str(srow.get("solver", ""))
+            if sname == "IBL":
+                solver_counts["IBL"] += 1
+            elif sname == "IBL+NN":
+                solver_counts["IBL+NN"] += 1
+            elif sname == "AeroMoE" or srow.get("is_neural", False):
+                solver_counts["AeroMoE"] += 1
+            else:
+                solver_counts["other"] += 1
+            if k in xf_m:
+                all_pairs.append((srow, xf_m[k]))
+                if not srow.get("is_neural", False):
+                    phys_pairs.append((srow, xf_m[k]))
+
+    return {
+        "n_req": n_req,
+        "xf_conv": n_xf,
+        "sf_phys_conv": n_sf_phys,
+        "sf_total_conv": n_sf_tot,
+        "sf_s": sf_ms / 1000.0,
+        "xf_s": xf_ms / 1000.0,
+        "solver_counts": solver_counts,
+        "phys": _compute_pair_metrics(phys_pairs),
+        "all": _compute_pair_metrics(all_pairs),
+    }
+
+
+def _entry_solver_str(e: dict) -> str:
+    sc = {"IBL": 0, "IBL+NN": 0, "AeroMoE": 0}
+    for srow in e["sf"].values():
+        sname = str(srow.get("solver", ""))
+        if sname == "IBL":
+            sc["IBL"] += 1
+        elif sname == "IBL+NN":
+            sc["IBL+NN"] += 1
+        elif sname == "AeroMoE" or srow.get("is_neural", False):
+            sc["AeroMoE"] += 1
+    parts = [f"{k}:{v}" for k, v in sc.items() if v > 0]
+    return ", ".join(parts) if parts else "—"
+
+
+def _pct(num: int, den: int) -> str:
+    return f"{100.0 * num / den:.1f}%" if den > 0 else "N/A"
+
+
+def _url_encode_badge(val: str) -> str:
+    return val.replace("-", "--").replace(" ", "_").replace("%", "%25")
+
+
 def write_markdown_report(data: Dict[str, Any], plot_paths: Dict[str, str]) -> None:
     sa = data["suite_a"]
-    lines: List[str] = []
-    lines.append("# SwiftFoil vs. XFOIL 6.99 — Comprehensive Multi-Parameter Benchmark\n")
-    lines.append(
-        "> Generated directly against `xfoil.exe` (XFOIL Version 6.99) using identical 160-panel geometry coordinates, boundary-layer settings, and `PACC` / `DUMP` / `CPWR` ground-truth outputs.\n"
-    )
+    meta = data.get("metadata") or _collect_metadata()
 
-    # Aggregate global viscous KPIs across suites A-E (excluding inviscid-only cases from viscous drag average)
-    all_phys_cl, all_phys_cd, all_phys_cm, all_phys_xtu = [], [], [], []
-    tot_pts = tot_xf = tot_sf_phys = tot_sf_all = 0
-    for grp in [data["suite_a"].values(), data["suite_b"]["naca2412"].values(), data["suite_b"]["naca8412"].values(),
-                data["suite_c"]["naca2412"].values(), data["suite_c"]["naca8412"].values(),
-                data["suite_d"].values(), data["suite_e"]["cl_mode"].values()]:
-        for entry in grp:
-            st = entry["stats"]
-            tot_pts += st["n_req"]
-            tot_xf += st["xf_conv"]
-            tot_sf_phys += st["sf_phys_conv"]
-            tot_sf_all += st["sf_total_conv"]
-            p = st["phys"]
-            if p["n"] > 0 and p["mae_cl"] is not None:
-                all_phys_cl.append((p["n"], p["mae_cl"]))
-                all_phys_cm.append((p["n"], p["mae_cm"]))
-                if p["mae_cd_cnt"] is not None:
-                    all_phys_cd.append((p["n"], p["mae_cd_cnt"]))
-                if p["mae_xtu"] is not None:
-                    all_phys_xtu.append((p["n"], p["mae_xtu"]))
-
-    def _wavg(pairs):
-        w_sum = sum(w for w, _ in pairs)
-        return sum(w * v for w, v in pairs) / w_sum if w_sum > 0 else 0.0
+    # Group entries for Suites A-E (viscous sweeps) and auxiliary sets
+    groups = {
+        "Suite A (10 Airfoils)": list(sa.values()),
+        "Suite B (Re Sweep)": list(data["suite_b"]["naca2412"].values()) + list(data["suite_b"]["naca8412"].values()),
+        "Suite C (Mach Sweep)": list(data["suite_c"]["naca2412"].values()) + list(data["suite_c"]["naca8412"].values()),
+        "Suite D (Transition)": list(data["suite_d"].values()),
+        "Suite E (Target-Cl)": list(data["suite_e"]["cl_mode"].values()),
+    }
+    viscous_entries = [e for grp in groups.values() for e in grp]
+    overall = _collect_group_stats(viscous_entries)
+    suite_stats = {name: _collect_group_stats(entries) for name, entries in groups.items()}
+    inviscid_entries = list(data["suite_e"]["inviscid"].values())
+    inv_stats = _collect_group_stats(inviscid_entries)
 
     # Attached-regime subset (-4 deg <= alpha <= +10 deg) across Suite A
-    att_cl, att_cd, att_cm, att_xtu = [], [], [], []
+    att_pairs: List[Tuple[dict, dict]] = []
     for e in sa.values():
         sf_m, xf_m = e["sf"], e["xf"]
-        for k in sf_m:
+        for k, srow in sf_m.items():
             a_v = float(k)
-            if -4.0 <= a_v <= 10.0 and k in xf_m and not sf_m[k].get("is_neural", False):
-                att_cl.append((1, abs(sf_m[k]["cl"] - xf_m[k]["cl"])))
-                att_cd.append((1, abs(sf_m[k]["cd"] - xf_m[k]["cd"]) * 1e4))
-                att_cm.append((1, abs(sf_m[k]["cm"] - xf_m[k]["cm"])))
-                att_xtu.append((1, abs(sf_m[k]["xt_up"] - xf_m[k]["xt_up"])))
+            if -4.0 <= a_v <= 10.0 and k in xf_m and not srow.get("is_neural", False):
+                att_pairs.append((srow, xf_m[k]))
+    att = _compute_pair_metrics(att_pairs)
 
+    # Suite B zero-lift (Cl=0.0) aggregate
+    cl0_tot = cl0_xf = cl0_sf_phys = cl0_sf_tot = 0
+    cl0_phys_pairs: List[Tuple[dict, dict]] = []
+    cl0_low_camber_pairs: List[Tuple[dict, dict]] = []
+    cl0_solver_counts = {"IBL": 0, "IBL+NN": 0, "AeroMoE": 0}
+    for fid in ["0012", "2412", "4412", "8412"]:
+        for rec in data["suite_b"]["cl_zero"][fid].values():
+            cl0_tot += 1
+            sf_r, xf_r = rec["sf"], rec["xf"]
+            if xf_r:
+                cl0_xf += 1
+            if sf_r:
+                cl0_sf_tot += 1
+                sname = str(sf_r.get("solver", ""))
+                if sname in cl0_solver_counts:
+                    cl0_solver_counts[sname] += 1
+                if not sf_r.get("is_neural", False):
+                    cl0_sf_phys += 1
+                    if xf_r:
+                        cl0_phys_pairs.append((sf_r, xf_r))
+                        if fid in ("0012", "2412", "4412"):
+                            cl0_low_camber_pairs.append((sf_r, xf_r))
+    cl0_phys = _compute_pair_metrics(cl0_phys_pairs)
+    cl0_mild = _compute_pair_metrics(cl0_low_camber_pairs)
+
+    # Dynamically detect high-delta bifurcation / stall outliers (|dCd| > 100 counts)
+    outliers: List[str] = []
+    outlier_sources = (
+        [("Suite A", e.get("label", "airfoil"), "α", e) for e in sa.values()]
+        + [("Suite B", f"NACA 2412 Re={e['Re']:.0e}", "α", e) for e in data["suite_b"]["naca2412"].values()]
+        + [("Suite B", f"NACA 8412 Re={e['Re']:.0e}", "α", e) for e in data["suite_b"]["naca8412"].values()]
+        + [("Suite C", f"NACA 2412 M={e['Mach']:.1f}", "α", e) for e in data["suite_c"]["naca2412"].values()]
+        + [("Suite C", f"NACA 8412 M={e['Mach']:.1f}", "α", e) for e in data["suite_c"]["naca8412"].values()]
+        + [("Suite D", e.get("label", "transition"), "α", e) for e in data["suite_d"].values()]
+        + [("Suite E", f"Target-Cl {fid.upper()}", "Cl", e) for fid, e in data["suite_e"]["cl_mode"].items()]
+    )
+    for sname, lbl, var_lbl, e in outlier_sources:
+        sf_m, xf_m = e["sf"], e["xf"]
+        for k, srow in sf_m.items():
+            if k in xf_m and not srow.get("is_neural", False):
+                dcd = abs(srow["cd"] - xf_m[k]["cd"]) * 1e4
+                if dcd > 100.0:
+                    unit = "°" if var_lbl == "α" else ""
+                    outliers.append(
+                        f"`{sname}` / **{lbl}** at `{var_lbl}={float(k):g}{unit}`: "
+                        f"SF=`{srow['cd']*1e4:.1f}` cnt vs. XF=`{xf_m[k]['cd']*1e4:.1f}` cnt (`Δ={dcd:.1f}` cnt, solver=`{srow['solver']}`)"
+                    )
+
+    op = overall["phys"]
+    oa = overall["all"]
+    sc_all = overall["solver_counts"]
+    amn_label = "Hybrid (AeroMoE_Net Active)" if meta.get("aeromoe_available") else "Pure-IBL (AeroMoE_Net Unavailable)"
+
+    # ------------------------------------------------------------------
+    # Build detailed docs/XFOIL_COMPARISON.md
+    # ------------------------------------------------------------------
+    docs_plot = {k: f"../{v}" for k, v in plot_paths.items()}
+    lines: List[str] = []
+
+    lines.append("# SwiftFoil vs. XFOIL 6.99 — Comprehensive Multi-Parameter Benchmark\n")
+    lines.append(
+        "> Head-to-head validation of **SwiftFoil** against native **XFOIL 6.99** (`xfoil.exe`) "
+        "using identical 160-panel coordinates, transition settings, and `PACC` / `DUMP` / `CPWR` outputs.\n"
+    )
+
+    # Metadata badges
+    att_cl_badge = f"{att['mae_cl']:.4f}" if att["mae_cl"] is not None else "N/A"
+    att_cd_badge = _url_encode_badge(f"{att['mae_cd_cnt']:.2f} cnt") if att["mae_cd_cnt"] is not None else "N/A"
+    mode_badge = "hybrid" if meta.get("aeromoe_available") else "pure--IBL"
+    badges = [
+        f"![Commit](https://img.shields.io/badge/commit-{_url_encode_badge(meta['git_commit'])}-0284c7?style=flat-square)",
+        "![XFOIL](https://img.shields.io/badge/reference-XFOIL_6.99-111827?style=flat-square)",
+        f"![Points](https://img.shields.io/badge/viscous_points-{overall['n_req']}-16a34a?style=flat-square)",
+        f"![Convergence](https://img.shields.io/badge/SF_physics_conv-{_url_encode_badge(_pct(overall['sf_phys_conv'], overall['n_req']))}-0284c7?style=flat-square)",
+        f"![Attached MAE Cl](https://img.shields.io/badge/attached_MAE(Cl)-{att_cl_badge}-7c3aed?style=flat-square)",
+        f"![Attached MAE Cd](https://img.shields.io/badge/attached_MAE(Cd)-{att_cd_badge}-ea580c?style=flat-square)",
+        f"![Solver Mode](https://img.shields.io/badge/mode-{mode_badge}-0f766e?style=flat-square)",
+        f"![Python](https://img.shields.io/badge/python-{_url_encode_badge(meta['python_version'])}-3776ab?style=flat-square)",
+    ]
+    lines.append(" ".join(badges) + "\n")
+
+    # Quick navigation links
+    lines.append(
+        "**Related docs:** [Documentation Index](INDEX.md) · "
+        "[Benchmarks & Validation Hub](BENCHMARKS_AND_VALIDATION.md) · "
+        "[Pure-IBL Formula Improvements](benchmarks/IBL_FORMULA_IMPROVEMENTS.md) · "
+        "[Root Summary Pointer](../XFOIL_COMPARISON.md) · "
+        "[Raw JSON Results](../xfoil_benchmark_results.json)\n"
+    )
+
+    # Table of Contents
+    lines.append("## Table of Contents\n")
+    lines.append("1. [Executive Summary](#executive-summary)")
+    lines.append("2. [Methodology & Solver Configuration](#methodology--solver-configuration)")
+    lines.append("3. [Suite A — Diverse Airfoil Families](#suite-a--diverse-airfoil-families)")
+    lines.append("4. [Suite B — Reynolds Number Scaling & Zero-Lift](#suite-b--reynolds-number-scaling--zero-lift)")
+    lines.append("5. [Suite C — Mach Compressibility Sweep](#suite-c--mach-compressibility-sweep)")
+    lines.append("6. [Suite D — Transition Modeling (`Ncrit`, Forced Trips, `-Tu`/`-ks`)](#suite-d--transition-modeling)")
+    lines.append("7. [Suite E — Target-`Cl` Mode & Inviscid Potential Flow](#suite-e--target-cl-mode--inviscid-potential-flow)")
+    lines.append("8. [Suite F — Surface & Boundary-Layer Distributions](#suite-f--surface--boundary-layer-distributions)")
+    lines.append("9. [Accuracy & Convergence Analysis](#accuracy--convergence-analysis)")
+    lines.append("10. [Wall-Clock Runtime Notes](#wall-clock-runtime-notes)")
+    lines.append("11. [Caveats, Limitations & Reference Behavior](#caveats-limitations--reference-behavior)")
+    lines.append("12. [Reproducing This Benchmark](#reproducing-this-benchmark)\n")
+
+    # Executive Summary
     lines.append("## Executive Summary\n")
-    lines.append("| Metric | Full Range (All Paired Suites A–E) | Attached Core (Suite A, $-4^\\circ \\le \\alpha \\le +10^\\circ$) |")
-    lines.append("| :--- | :---: | :---: |")
-    lines.append(f"| Total Operating Points Evaluated | **{tot_pts}** | **{len(att_cl)} paired** |")
-    lines.append(f"| XFOIL 6.99 Converged Points | **{tot_xf} / {tot_pts} ({100.0 * tot_xf / tot_pts:.1f}%)** | — |")
-    lines.append(f"| SwiftFoil Coupled Physics Converged (`IBL` / `IBL+NN`) | **{tot_sf_phys} / {tot_pts} ({100.0 * tot_sf_phys / tot_pts:.1f}%)** | — |")
-    lines.append(f"| SwiftFoil Total Converged (incl. `AeroMoE` Stall Fallback) | **{tot_sf_all} / {tot_pts} ({100.0 * tot_sf_all / tot_pts:.1f}%)** | — |")
-    lines.append(f"| Weighted Physics $\\text{{MAE}}(C_l)$ vs. XFOIL 6.99 | **{_wavg(all_phys_cl):.4f}** | **{_wavg(att_cl):.4f}** |")
-    lines.append(f"| Weighted Physics $\\text{{MAE}}(C_d)$ vs. XFOIL 6.99 | **{_wavg(all_phys_cd):.2f} counts** | **{_wavg(att_cd):.2f} counts** |")
-    lines.append(f"| Weighted Physics $\\text{{MAE}}(C_m)$ vs. XFOIL 6.99 | **{_wavg(all_phys_cm):.4f}** | **{_wavg(att_cm):.4f}** |")
-    lines.append(f"| Weighted Physics $\\text{{MAE}}(X_{{tr,u}})$ vs. XFOIL 6.99 | **{_wavg(all_phys_xtu):.4f} c** | **{_wavg(att_xtu):.4f} c** |\n")
+    lines.append(
+        f"Across **{overall['n_req']} viscous sweep operating points** spanning Suites A–E "
+        f"(10 airfoil families, `Re = 1e5–6e6`, `Mach = 0.0–0.6`, natural/forced/environmental transition, and target-`Cl` sweeps), "
+        f"SwiftFoil converged **{_pct(overall['sf_phys_conv'], overall['n_req'])} ({overall['sf_phys_conv']}/{overall['n_req']})** "
+        f"in its coupled viscous physics solver (`IBL` / `IBL+NN`) and "
+        f"**{_pct(overall['sf_total_conv'], overall['n_req'])} ({overall['sf_total_conv']}/{overall['n_req']})** "
+        f"including `AeroMoE` stall fallback, compared to "
+        f"**{_pct(overall['xf_conv'], overall['n_req'])} ({overall['xf_conv']}/{overall['n_req']})** for XFOIL 6.99.\n"
+    )
+
+    lines.append("| Metric | Full Range (All Paired Suites A–E) | Attached Core (Suite A, $-4^\\circ \\le \\alpha \\le +10^\\circ$) | All SF incl. `AeroMoE` (Suites A–E) |")
+    lines.append("| :--- | :---: | :---: | :---: |")
+    lines.append(f"| Operating Points Evaluated | **{overall['n_req']}** | **—** | **{overall['n_req']}** |")
+    lines.append(f"| XFOIL 6.99 Converged | **{overall['xf_conv']} / {overall['n_req']} ({_pct(overall['xf_conv'], overall['n_req'])})** | — | **{overall['xf_conv']} / {overall['n_req']} ({_pct(overall['xf_conv'], overall['n_req'])})** |")
+    lines.append(f"| SwiftFoil Converged | **{overall['sf_phys_conv']} / {overall['n_req']} ({_pct(overall['sf_phys_conv'], overall['n_req'])})** (physics) | — | **{overall['sf_total_conv']} / {overall['n_req']} ({_pct(overall['sf_total_conv'], overall['n_req'])})** (total) |")
+    lines.append(f"| Matched Pairs (`n`) vs. XFOIL 6.99 | **{op['n']}** | **{att['n']}** | **{oa['n']}** |")
+    lines.append(f"| $\\text{{MAE}}(C_l)$ / $\\text{{RMSE}}(C_l)$ | **{_fmt(op['mae_cl'], '.4f')}** / {_fmt(op['rmse_cl'], '.4f')} | **{_fmt(att['mae_cl'], '.4f')}** / {_fmt(att['rmse_cl'], '.4f')} | {_fmt(oa['mae_cl'], '.4f')} / {_fmt(oa['rmse_cl'], '.4f')} |")
+    lines.append(f"| $\\text{{MAE}}(C_d)$ / $\\text{{RMSE}}(C_d)$ (counts) | **{_fmt(op['mae_cd_cnt'], '.2f')}** / {_fmt(op['rmse_cd_cnt'], '.2f')} | **{_fmt(att['mae_cd_cnt'], '.2f')}** / {_fmt(att['rmse_cd_cnt'], '.2f')} | {_fmt(oa['mae_cd_cnt'], '.2f')} / {_fmt(oa['rmse_cd_cnt'], '.2f')} |")
+    lines.append(f"| $\\text{{MAE}}(C_m)$ / $\\text{{RMSE}}(C_m)$ | **{_fmt(op['mae_cm'], '.4f')}** / {_fmt(op['rmse_cm'], '.4f')} | **{_fmt(att['mae_cm'], '.4f')}** / {_fmt(att['rmse_cm'], '.4f')} | {_fmt(oa['mae_cm'], '.4f')} / {_fmt(oa['rmse_cm'], '.4f')} |")
+    lines.append(f"| $\\text{{MAE}}(X_{{tr,u}})$ / $\\text{{RMSE}}(X_{{tr,u}})$ (c) | **{_fmt(op['mae_xtu'], '.4f')}** / {_fmt(op['rmse_xtu'], '.4f')} | **{_fmt(att['mae_xtu'], '.4f')}** / {_fmt(att['rmse_xtu'], '.4f')} | {_fmt(oa['mae_xtu'], '.4f')} / {_fmt(oa['rmse_xtu'], '.4f')} |")
+    lines.append(
+        f"| Solver Breakdown (SF points) | `IBL`: {sc_all['IBL']} · `IBL+NN`: {sc_all['IBL+NN']} | — | `AeroMoE`: {sc_all['AeroMoE']} |\n"
+    )
+
+    lines.append("### Per-Suite Summary (Coupled Physics vs. XFOIL 6.99)\n")
+    lines.append("| Suite | Eval | XFOIL Conv | SF Phys Conv | SF Total Conv | Matched (`n`) | MAE / RMSE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE / RMSE ($C_m$) | MAE ($X_{tr,u}$) | Solver Mix |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+    for sname, sst in suite_stats.items():
+        sp = sst["phys"]
+        sc = sst["solver_counts"]
+        smix = ", ".join(f"{k}:{v}" for k, v in sc.items() if v > 0 and k != "other")
+        lines.append(
+            f"| **{sname}** | {sst['n_req']} | {sst['xf_conv']}/{sst['n_req']} ({_pct(sst['xf_conv'], sst['n_req'])}) | "
+            f"{sst['sf_phys_conv']}/{sst['n_req']} ({_pct(sst['sf_phys_conv'], sst['n_req'])}) | "
+            f"{sst['sf_total_conv']}/{sst['n_req']} ({_pct(sst['sf_total_conv'], sst['n_req'])}) | {sp['n']} | "
+            f"{_fmt(sp['mae_cl'], '.4f')} / {_fmt(sp['rmse_cl'], '.4f')} | "
+            f"{_fmt(sp['mae_cd_cnt'], '.2f')} / {_fmt(sp['rmse_cd_cnt'], '.2f')} | "
+            f"{_fmt(sp['mae_cm'], '.4f')} / {_fmt(sp['rmse_cm'], '.4f')} | "
+            f"{_fmt(sp['mae_xtu'], '.4f')} | {smix} |"
+        )
+    # Auxiliary rows
+    ip = inv_stats["phys"]
+    lines.append(
+        f"| **Suite E (Inviscid)** *(excl. above)* | {inv_stats['n_req']} | {inv_stats['xf_conv']}/{inv_stats['n_req']} | "
+        f"{inv_stats['sf_phys_conv']}/{inv_stats['n_req']} | {inv_stats['sf_total_conv']}/{inv_stats['n_req']} | {ip['n']} | "
+        f"{_fmt(ip['mae_cl'], '.5f')} / {_fmt(ip['rmse_cl'], '.5f')} | 0.00 / 0.00 | "
+        f"{_fmt(ip['mae_cm'], '.5f')} / {_fmt(ip['rmse_cm'], '.5f')} | — | Inviscid |"
+    )
+    cl0_smix = ", ".join(f"{k}:{v}" for k, v in cl0_solver_counts.items() if v > 0)
+    lines.append(
+        f"| **Suite B (Zero-Lift $C_l=0$)** *(excl. above)* | {cl0_tot} | {cl0_xf}/{cl0_tot} | "
+        f"{cl0_sf_phys}/{cl0_tot} | {cl0_sf_tot}/{cl0_tot} | {cl0_phys['n']} | "
+        f"{_fmt(cl0_phys['mae_cl'], '.5f')} / {_fmt(cl0_phys['rmse_cl'], '.5f')} | "
+        f"{_fmt(cl0_phys['mae_cd_cnt'], '.2f')} / {_fmt(cl0_phys['rmse_cd_cnt'], '.2f')} | "
+        f"{_fmt(cl0_phys['mae_cm'], '.4f')} / {_fmt(cl0_phys['rmse_cm'], '.4f')} | — | {cl0_smix} |\n"
+    )
+    lines.append(
+        "> [!NOTE]\n"
+        "> The **446-point** headline viscous KPI covers Suites A, B (`Re` sweep), C (`Mach` sweep), D (transition), and E (target-`Cl`). "
+        "Suite B's 48 single-point zero-lift solves, Suite E's 18 inviscid points, and Suite F's 2 nodal BL dumps are reported separately above and in their own sections.\n"
+    )
+
+    # Methodology & Solver Configuration
+    lines.append("## Methodology & Solver Configuration\n")
+    lines.append(
+        "1. **Shared Geometry & Panelization**: Each airfoil is constructed in SwiftFoil at `npanel = 160` "
+        "(NACA 4/5-digit generator, `.dat` spline, 8-weight CST, or trailing-edge flap deflection). "
+        "The exact resulting panel coordinates are exported in CCW order (`af.dat`) to `xfoil.exe` with `PPAR N 160` and `PANE`.\n"
+        "2. **Reference Execution (`xfoil.exe`)**: XFOIL runs inside an isolated temp directory per polar with "
+        "`PLOP G`, `OPER`, `VISC Re`, `MACH M`, `ITER 300`, `VPAR N Ncrit / XTR xtr_up xtr_lo`, and `PACC pol.tmp`. "
+        "Positive branches run first (using `ASEQ`/`CSEQ` when uniformly spaced), followed by `INIT` and the negative branch. "
+        "Each subprocess has a `30 s` wall-clock timeout.\n"
+        "3. **SwiftFoil Execution**: Uses the exact CLI sweep orchestration helpers (`_preseed_neural_polar` and `_solve_sweep_point` from `swiftfoil/cli.py`) "
+        "with `niglob = 150`, positive/negative outward continuation branches, warm boundary-layer state reuse strictly from converged physics states, "
+        "and separate tagging of `IBL`, `IBL+NN`, and `AeroMoE` fallback solutions.\n"
+    )
+    lines.append(
+        "> [!IMPORTANT]\n"
+        f"> **Solver Mode Used — `{amn_label}`**\n"
+        "> `run_xfoil_benchmark.py` runs SwiftFoil in its **default hybrid configuration** (`no_smart=False`, `allow_amn=True`, "
+        "`_preseed_neural_polar` enabled when `AeroMoE_Net` is installed and within domain). "
+        "Points that converge purely in the Newton IBL solver are labeled `IBL`; points that used neural initialization to reach a converged coupled physics residual are labeled `IBL+NN`; "
+        "points where physics did not converge and fell back to the neural surrogate are labeled `AeroMoE` and **excluded from physics-only error metrics**. "
+        "For the **strictly pure-IBL (`--no-amn`)** benchmark across the 672-case stress suite (`614/672 = 91.37%`), see [IBL Formula Improvements](benchmarks/IBL_FORMULA_IMPROVEMENTS.md).\n"
+    )
+
+    lines.append("### Run Environment & Metadata\n")
+    lines.append("| Field | Value |")
+    lines.append("| :--- | :--- |")
+    lines.append(f"| Timestamp (UTC) | `{meta['timestamp_utc']}` |")
+    lines.append(f"| Git Commit | `{meta['git_commit']}` |")
+    lines.append(f"| SwiftFoil Version | `{meta['swiftfoil_version']}` |")
+    lines.append(f"| Reference Solver | XFOIL `{meta['xfoil_version']}` (`{meta['xfoil_binary']}`) |")
+    lines.append(f"| Panel Count | `{meta['npanel']}` |")
+    lines.append(f"| `AeroMoE_Net` Available | `{meta['aeromoe_available']}` |")
+    lines.append(f"| Python / OS | `{meta['python_version']}` / `{meta['os_platform']}` |")
+    lines.append(f"| Scientific Stack | NumPy `{meta['numpy_version']}`, SciPy `{meta['scipy_version']}`, Numba `{meta['numba_version']}`, Matplotlib `{meta['matplotlib_version']}` |\n")
 
     # Suite A
-    lines.append("## 1. Suite A — Diverse Airfoil Families ($Re = 1\\times 10^6$, $M = 0.0$, $N_{crit} = 9.0$)\n")
-    lines.append("Polars span $-14^\\circ$ to $+18^\\circ$ (`1°` step on NACA `0012`/`2412`/`4412`/`8412`; `-12°` to `+16°` step `2°` on `.dat`/CST/Flap).\n")
-    lines.append("| Airfoil | Category | $t_{max}$ | XFOIL Conv | SF Physics Conv | SF Total Conv | Physics MAE($C_l$) | Physics MAE($C_d$ cnt) | Physics MAE($C_m$) | Physics MAE($X_{tr,u}$) | SF Time (s) | XFOIL Time (s) |")
-    lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("## Suite A — Diverse Airfoil Families\n")
+    lines.append(
+        "Conditions: $Re = 1\\times 10^6$, $M = 0.0$, $N_{crit} = 9.0$, free transition ($X_{tr} = 1.0, 1.0$). "
+        "Polars span $-14^\\circ$ to $+18^\\circ$ (`1°` step on NACA `0012`/`2412`/`4412`/`8412`) and "
+        "$-12^\\circ$ to $+16^\\circ$ (`2°` step on NACA `23012`, `.dat` airfoils, CST Custom, and flapped NACA 0012).\n"
+    )
+    lines.append("| Airfoil | Category | $t_{max}$ | XF Conv | SF Phys | SF Total | Paired `n` | MAE / RMSE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE ($C_m$) | MAE ($X_{tr,u}$) | Solver Mix | SF (s) | XF (s) |")
+    lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: | :---: |")
     for e in sa.values():
         st, p, g = e["stats"], e["stats"]["phys"], e["geo"]
+        p_full = _compute_pair_metrics([(e["sf"][k], e["xf"][k]) for k in e["sf"] if k in e["xf"] and not e["sf"][k].get("is_neural", False)])
         lines.append(
             f"| {e['label']} | {e['category']} | {g['t_max']*100:.1f}% | "
-            f"{st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | {st['sf_total_conv']}/{st['n_req']} | "
-            f"{_fmt(p['mae_cl'], '.4f')} | {_fmt(p['mae_cd_cnt'], '.2f')} | {_fmt(p['mae_cm'], '.4f')} | {_fmt(p['mae_xtu'], '.4f')} | "
-            f"{e['sf_ms']/1000:.2f} | {e['xf_ms']/1000:.2f} |"
+            f"{st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | {st['sf_total_conv']}/{st['n_req']} | {p_full['n']} | "
+            f"{_fmt(p_full['mae_cl'], '.4f')} / {_fmt(p_full['rmse_cl'], '.4f')} | "
+            f"{_fmt(p_full['mae_cd_cnt'], '.2f')} / {_fmt(p_full['rmse_cd_cnt'], '.2f')} | "
+            f"{_fmt(p_full['mae_cm'], '.4f')} | {_fmt(p_full['mae_xtu'], '.4f')} | "
+            f"{_entry_solver_str(e)} | {e['sf_ms']/1000:.2f} | {e['xf_ms']/1000:.2f} |"
         )
     lines.append("")
-    lines.append(f"![NACA Families Polars]({plot_paths['fig1']})\n")
-    lines.append(f"![Custom CST and Flap Polars]({plot_paths['fig2']})\n")
+    lines.append(f"![NACA Families Polars]({docs_plot['fig1']})\n")
+    lines.append(f"![Custom CST and Flap Polars]({docs_plot['fig2']})\n")
 
     # Suite B
-    lines.append("## 2. Suite B — Reynolds Number Scaling ($10^5$ to $6\\times 10^6$) & Zero-Lift ($C_l = 0.0$)\n")
-    lines.append("| Airfoil | $Re$ | XFOIL Conv | SF Phys Conv | Physics MAE($C_l$) | Physics MAE($C_d$ cnt) | Physics MAE($C_m$) | Physics MAE($X_{tr,u}$) |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("## Suite B — Reynolds Number Scaling & Zero-Lift\n")
+    lines.append(
+        "Reynolds sweep spans $Re \\in [10^5, 6\\times 10^6]$ at $M = 0.0, N_{crit} = 9.0$ on NACA 2412 "
+        "($\\alpha \\in [-4^\\circ, +12^\\circ]$ step `2°`) and high-camber NACA 8412 ($\\alpha \\in [-6^\\circ, +10^\\circ]$ step `2°`).\n"
+    )
+    lines.append("| Airfoil | $Re$ | XF Conv | SF Phys | SF Total | Paired `n` | MAE / RMSE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE ($C_m$) | MAE ($X_{tr,u}$) | Solver Mix |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
     for fid, fname in [("naca2412", "NACA 2412"), ("naca8412", "NACA 8412")]:
         for re_k, re_e in data["suite_b"][fid].items():
-            st, p = re_e["stats"], re_e["stats"]["phys"]
+            st = re_e["stats"]
+            pf = _compute_pair_metrics([(re_e["sf"][k], re_e["xf"][k]) for k in re_e["sf"] if k in re_e["xf"] and not re_e["sf"][k].get("is_neural", False)])
             lines.append(
                 f"| {fname} | {re_e['Re']:.0e} | {st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | "
-                f"{_fmt(p['mae_cl'], '.4f')} | {_fmt(p['mae_cd_cnt'], '.2f')} | {_fmt(p['mae_cm'], '.4f')} | {_fmt(p['mae_xtu'], '.4f')} |"
+                f"{st['sf_total_conv']}/{st['n_req']} | {pf['n']} | "
+                f"{_fmt(pf['mae_cl'], '.4f')} / {_fmt(pf['rmse_cl'], '.4f')} | "
+                f"{_fmt(pf['mae_cd_cnt'], '.2f')} / {_fmt(pf['rmse_cd_cnt'], '.2f')} | "
+                f"{_fmt(pf['mae_cm'], '.4f')} | {_fmt(pf['mae_xtu'], '.4f')} | {_entry_solver_str(re_e)} |"
             )
     lines.append("\n### Zero-Lift ($C_l = 0.0$) Across Low Re & Moderate Mach\n")
+    lines.append(
+        f"Across **NACA 0012 / 2412 / 4412** (`{cl0_mild['n']}` paired physics solves), zero-lift drag matched XFOIL 6.99 to "
+        f"**{_fmt(cl0_mild['mae_cd_cnt'], '.2f')} counts MAE** (`RMSE = {_fmt(cl0_mild['rmse_cd_cnt'], '.2f')} counts`) and "
+        f"**{_fmt(cl0_mild['mae_alpha'], '.3f')}° MAE($\\alpha$)**. Including the deeply separated **NACA 8412** negative-stall cliff (`{cl0_phys['n']}` total paired physics solves), "
+        f"overall zero-lift $\\text{{MAE}}(C_d) = {_fmt(cl0_phys['mae_cd_cnt'], '.2f')}$ counts.\n"
+    )
     lines.append("| Airfoil | $Re$ | Mach | SF Solver | SF $\\alpha$ (°) | XFOIL $\\alpha$ (°) | SF $C_d$ (cnt) | XFOIL $C_d$ (cnt) | $|\\Delta C_d|$ (cnt) |")
     lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for fid in ["0012", "2412", "4412", "8412"]:
@@ -1107,65 +1482,104 @@ def write_markdown_report(data: Dict[str, Any], plot_paths: Dict[str, str]) -> N
             dcd = _fmt(abs(sf_r["cd"] - xf_r["cd"]), ".2f", 1e4) if (sf_r and xf_r) else "N/A"
             lines.append(f"| NACA {fid} | {rec['Re']:.0e} | {rec['Mach']:.1f} | {sf_s} | {sf_a} | {xf_a} | {sf_cd} | {xf_cd} | {dcd} |")
     lines.append("")
-    lines.append(f"![Reynolds and Cl=0 Comparison]({plot_paths['fig3']})\n")
+    lines.append(f"![Reynolds and Cl=0 Comparison]({docs_plot['fig3']})\n")
 
     # Suite C
-    lines.append("## 3. Suite C — Mach Compressibility Sweep ($M \\in [0.0, 0.6]$, $Re = 3\\times 10^6$)\n")
-    lines.append("| Airfoil | Mach | XFOIL Conv | SF Phys Conv | Physics MAE($C_l$) | Physics MAE($C_d$ cnt) | Physics MAE($C_m$) |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("## Suite C — Mach Compressibility Sweep\n")
+    lines.append("Conditions: $M \\in [0.0, 0.2, 0.4, 0.6]$, $Re = 3\\times 10^6$, $N_{crit} = 9.0$ using Kármán–Tsien compressibility correction.\n")
+    lines.append("| Airfoil | Mach | XF Conv | SF Phys | SF Total | Paired `n` | MAE / RMSE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE / RMSE ($C_m$) | Solver Mix |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
     for fid, fname in [("naca2412", "NACA 2412"), ("naca8412", "NACA 8412")]:
         for mk, me in data["suite_c"][fid].items():
-            st, p = me["stats"], me["stats"]["phys"]
+            st = me["stats"]
+            pf = _compute_pair_metrics([(me["sf"][k], me["xf"][k]) for k in me["sf"] if k in me["xf"] and not me["sf"][k].get("is_neural", False)])
             lines.append(
                 f"| {fname} | {me['Mach']:.1f} | {st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | "
-                f"{_fmt(p['mae_cl'], '.4f')} | {_fmt(p['mae_cd_cnt'], '.2f')} | {_fmt(p['mae_cm'], '.4f')} |"
+                f"{st['sf_total_conv']}/{st['n_req']} | {pf['n']} | "
+                f"{_fmt(pf['mae_cl'], '.4f')} / {_fmt(pf['rmse_cl'], '.4f')} | "
+                f"{_fmt(pf['mae_cd_cnt'], '.2f')} / {_fmt(pf['rmse_cd_cnt'], '.2f')} | "
+                f"{_fmt(pf['mae_cm'], '.4f')} / {_fmt(pf['rmse_cm'], '.4f')} | {_entry_solver_str(me)} |"
             )
     lines.append("")
-    lines.append(f"![Mach Compressibility Sweep]({plot_paths['fig4']})\n")
+    lines.append(f"![Mach Compressibility Sweep]({docs_plot['fig4']})\n")
 
     # Suite D
-    lines.append("## 4. Suite D — Transition ($N_{crit}$, Forced Trips $X_{tr}$, & `-Tu`/`-ks` Environmental Sync)\n")
-    lines.append("| Case (NACA 2412, $Re=10^6$) | Effective $N_{crit}$ | XFOIL Conv | SF Phys Conv | Physics MAE($C_d$ cnt) | Physics MAE($X_{tr,u}$) | Physics MAE($X_{tr,l}$) |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("## Suite D — Transition Modeling\n")
+    lines.append(
+        "Conditions: NACA 2412, $Re = 1\\times 10^6$, $M = 0.0$, $\\alpha \\in [-2^\\circ, +12^\\circ]$ step `2°`. "
+        "Verifies natural $e^N$ sensitivity ($N_{crit} \\in \\{3, 9, 12\\}$), symmetric/asymmetric forced boundary-layer trips (`--xtr`), "
+        "and environmental freestream turbulence/roughness (`-Tu` / `-ks`) mapping to effective $N_{crit}$.\n"
+    )
+    lines.append("| Case | Eff. $N_{crit}$ | XF Conv | SF Phys | Paired `n` | MAE / RMSE ($C_d$ cnt) | MAE ($X_{tr,u}$) | MAE ($X_{tr,l}$) | Solver Mix |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
     for de in data["suite_d"].values():
-        st, p = de["stats"], de["stats"]["phys"]
+        st = de["stats"]
+        pf = _compute_pair_metrics([(de["sf"][k], de["xf"][k]) for k in de["sf"] if k in de["xf"] and not de["sf"][k].get("is_neural", False)])
         lines.append(
-            f"| {de['label']} | {de['eff_ncrit']:.3f} | {st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | "
-            f"{_fmt(p['mae_cd_cnt'], '.2f')} | {_fmt(p['mae_xtu'], '.4f')} | {_fmt(p['mae_xtl'], '.4f')} |"
+            f"| {de['label']} | {de['eff_ncrit']:.3f} | {st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | {pf['n']} | "
+            f"{_fmt(pf['mae_cd_cnt'], '.2f')} / {_fmt(pf['rmse_cd_cnt'], '.2f')} | "
+            f"{_fmt(pf['mae_xtu'], '.4f')} | {_fmt(pf['mae_xtl'], '.4f')} | {_entry_solver_str(de)} |"
         )
     lines.append("")
-    lines.append(f"![Transition Ncrit Trips Tu ks]({plot_paths['fig5']})\n")
+    lines.append(f"![Transition Ncrit Trips Tu ks]({docs_plot['fig5']})\n")
 
     # Suite E
-    lines.append("## 5. Suite E — Target-$C_l$ Mode (`--cl`) & Inviscid Potential Flow (`visc=False`)\n")
-    lines.append("| Mode / Airfoil | Targets | XFOIL Conv | SF Phys Conv | MAE($\\alpha$) (deg) | MAE($C_l$) | MAE($C_d$ cnt) | MAE($C_m$) |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("## Suite E — Target-$C_l$ Mode & Inviscid Potential Flow\n")
+    lines.append(
+        "Target-$C_l$ sweeps prescribe $C_l \\in [0.0, 1.25]$ (step `0.25`) at $Re = 10^6, M = 0.2, N_{crit} = 9.0$. "
+        "Inviscid comparisons run `visc=False` across $\\alpha \\in [-8^\\circ, +12^\\circ]$ at $M = 0.0$.\n"
+    )
+    lines.append("| Mode / Airfoil | Targets | XF Conv | SF Phys | Paired `n` | MAE / RMSE ($\\alpha$, °) | MAE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE / RMSE ($C_m$) |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for fid, fname in [("naca2412", "Target-$C_l$: NACA 2412"), ("naca8412", "Target-$C_l$: NACA 8412")]:
         ce = data["suite_e"]["cl_mode"][fid]
-        st, p = ce["stats"], ce["stats"]["phys"]
-        lines.append(f"| {fname} ($M=0.2$) | 0.0..1.25 | {st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | {_fmt(p['mae_alpha'], '.4f')} | {_fmt(p['mae_cl'], '.5f')} | {_fmt(p['mae_cd_cnt'], '.2f')} | {_fmt(p['mae_cm'], '.4f')} |")
+        st = ce["stats"]
+        pf = _compute_pair_metrics([(ce["sf"][k], ce["xf"][k]) for k in ce["sf"] if k in ce["xf"] and not ce["sf"][k].get("is_neural", False)])
+        lines.append(
+            f"| {fname} ($M=0.2$) | 0.0..1.25 | {st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | {pf['n']} | "
+            f"{_fmt(pf['mae_alpha'], '.4f')} / {_fmt(pf['rmse_alpha'], '.4f')} | {_fmt(pf['mae_cl'], '.5f')} | "
+            f"{_fmt(pf['mae_cd_cnt'], '.2f')} / {_fmt(pf['rmse_cd_cnt'], '.2f')} | "
+            f"{_fmt(pf['mae_cm'], '.4f')} / {_fmt(pf['rmse_cm'], '.4f')} |"
+        )
     for fid, fname in [("naca0012", "Inviscid: NACA 0012"), ("naca2412", "Inviscid: NACA 2412")]:
         ie = data["suite_e"]["inviscid"][fid]
-        st, p = ie["stats"], ie["stats"]["phys"]
-        lines.append(f"| {fname} | -8..+12° | {st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | 0.0000 | {_fmt(p['mae_cl'], '.5f')} | 0.00 | {_fmt(p['mae_cm'], '.5f')} |")
+        st = ie["stats"]
+        pf = _compute_pair_metrics([(ie["sf"][k], ie["xf"][k]) for k in ie["sf"] if k in ie["xf"] and not ie["sf"][k].get("is_neural", False)])
+        lines.append(
+            f"| {fname} | -8..+12° | {st['xf_conv']}/{st['n_req']} | {st['sf_phys_conv']}/{st['n_req']} | {pf['n']} | "
+            f"0.0000 / 0.0000 | {_fmt(pf['mae_cl'], '.5f')} | 0.00 / 0.00 | "
+            f"{_fmt(pf['mae_cm'], '.5f')} / {_fmt(pf['rmse_cm'], '.5f')} |"
+        )
     lines.append("")
-    lines.append(f"![Target Cl and Inviscid]({plot_paths['fig6']})\n")
+    lines.append(f"![Target Cl and Inviscid]({docs_plot['fig6']})\n")
 
-    # Suite F & G
-    lines.append("## 6. Suite F & G — Surface / Boundary-Layer Distributions & Performance\n")
+    # Suite F
+    lines.append("## Suite F — Surface & Boundary-Layer Distributions\n")
+    lines.append("Nodal comparisons extracted via XFOIL `DUMP` + `CPWR` against SwiftFoil's post-processed surface/BL vectors ($C_p$, $C_f$, $H_k$, $\\delta^*$).\n")
+    lines.append("| Case | SF Solver | SF $C_l$ / XF $C_l$ | SF $C_d$ / XF $C_d$ (cnt) | SF $C_m$ / XF $C_m$ | SF $X_{tr,u}$ / XF $X_{tr,u}$ |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
     for fentry in data["suite_f"].values():
         sf_s, xf_s = fentry["sf_scalar"], fentry["xf_scalar"]
         if sf_s and xf_s:
             lines.append(
-                f"- **{fentry['label']}**: SwiftFoil (`{sf_s['solver']}`): $C_l={sf_s['cl']:.4f}, C_d={sf_s['cd']:.5f}, C_m={sf_s['cm']:.4f}, X_{{tr,u}}={sf_s['xt_up']:.3f}$ vs. XFOIL 6.99: $C_l={xf_s['cl']:.4f}, C_d={xf_s['cd']:.5f}, C_m={xf_s['cm']:.4f}, X_{{tr,u}}={xf_s['xt_up']:.3f}$\n"
+                f"| **{fentry['label']}** | `{sf_s['solver']}` | "
+                f"{sf_s['cl']:.4f} / {xf_s['cl']:.4f} | "
+                f"{sf_s['cd']*1e4:.2f} / {xf_s['cd']*1e4:.2f} | "
+                f"{sf_s['cm']:.4f} / {xf_s['cm']:.4f} | "
+                f"{sf_s['xt_up']:.3f} / {xf_s['xt_up']:.3f} |"
             )
-    lines.append(f"![BL Profiles and Summary]({plot_paths['fig7']})\n")
+    lines.append("")
+    lines.append(f"![BL Profiles and Summary]({docs_plot['fig7']})\n")
 
-    lines.append("## 7. Key Technical Findings & Solver Diagnostics\n")
+    # Accuracy & Convergence Analysis
+    lines.append("## Accuracy & Convergence Analysis\n")
     e387_f = data["suite_f"]["e387_a6_re2e5"]
     e387_sf = e387_f.get("sf_scalar") or {}
     e387_xf = e387_f.get("xf_scalar") or {}
-    tu_ks_p = data["suite_d"]["tu_ks_sync"]["stats"]["phys"]
+    tu_ks_e = data["suite_d"]["tu_ks_sync"]
+    tu_ks_p = tu_ks_e["stats"]["phys"]
+    t30 = data["suite_d"]["trip_30"]["stats"]["phys"]
+    ta = data["suite_d"]["trip_asym"]["stats"]["phys"]
     cl24_p = data["suite_e"]["cl_mode"]["naca2412"]["stats"]["phys"]
     inv_cls = [
         (data["suite_e"]["inviscid"][fid]["stats"]["phys"].get("mae_cl") or 0.0)
@@ -1175,34 +1589,155 @@ def write_markdown_report(data: Dict[str, Any], plot_paths: Dict[str, str]) -> N
         (data["suite_e"]["inviscid"][fid]["stats"]["phys"].get("mae_cm") or 0.0)
         for fid in ("naca0012", "naca2412")
     ]
+
+    lines.append(
+        f"- **Attached Core & Separation-Bubble Fidelity**: Across the attached polar core (`-4° <= α <= +10°`, `{att['n']}` paired physics points), "
+        f"SwiftFoil achieves $\\text{{MAE}}(C_l) = {_fmt(att['mae_cl'], '.4f')}$ (`RMSE = {_fmt(att['rmse_cl'], '.4f')}`), "
+        f"$\\text{{MAE}}(C_d) = {_fmt(att['mae_cd_cnt'], '.2f')}$ counts (`RMSE = {_fmt(att['rmse_cd_cnt'], '.2f')}`), "
+        f"$\\text{{MAE}}(C_m) = {_fmt(att['mae_cm'], '.4f')}$, and $\\text{{MAE}}(X_{{tr,u}}) = {_fmt(att['mae_xtu'], '.4f')}$ c. "
+        f"On **Eppler 387** (`Re = 2e5, α = 6°`), SwiftFoil resolves the laminar separation bubble displacement peak ($\\delta^*$) with "
+        f"`Cl = {_fmt(e387_sf.get('cl'), '.4f')}` (XF: `{_fmt(e387_xf.get('cl'), '.4f')}`), "
+        f"`Cd = {_fmt(e387_sf.get('cd'), '.5f')}` (XF: `{_fmt(e387_xf.get('cd'), '.5f')}`), and "
+        f"`Xtr_u = {_fmt(e387_sf.get('xt_up'), '.3f')}` (XF: `{_fmt(e387_xf.get('xt_up'), '.3f')}`)."
+    )
+    lines.append(
+        f"- **Higher Stall & Cliff Convergence**: Across all `{overall['n_req']}` viscous sweep points, SwiftFoil converged "
+        f"**{_pct(overall['sf_phys_conv'], overall['n_req'])} ({overall['sf_phys_conv']}/{overall['n_req']})** in coupled physics (`IBL`: `{sc_all['IBL']}`, `IBL+NN`: `{sc_all['IBL+NN']}`) "
+        f"and **{_pct(overall['sf_total_conv'], overall['n_req'])} ({overall['sf_total_conv']}/{overall['n_req']})** with `AeroMoE` fallback (`{sc_all['AeroMoE']}` pts), "
+        f"versus **{_pct(overall['xf_conv'], overall['n_req'])} ({overall['xf_conv']}/{overall['n_req']})** for XFOIL 6.99."
+    )
+    lines.append(
+        f"- **Transition, Forced-Trip & Environmental `-Tu`/`-ks` Parity**: "
+        f"Running SwiftFoil with `-Tu 0.002 -ks 0.0005` (`effective Ncrit = {tu_ks_e['eff_ncrit']:.3f}`) matched XFOIL at `N = {tu_ks_e['eff_ncrit']:.3f}` "
+        f"to **{_fmt(tu_ks_p.get('mae_cd_cnt'), '.2f')} counts MAE($C_d$)** and **{_fmt(tu_ks_p.get('mae_xtu'), '.4f')} c MAE($X_{{tr,u}}$)**. "
+        f"Symmetric (`0.30, 0.30`) and asymmetric (`0.05, 0.50`) forced trips matched to **{_fmt(t30['mae_cd_cnt'], '.2f')} / {_fmt(ta['mae_cd_cnt'], '.2f')} counts MAE($C_d$)**, "
+        f"**{_fmt(t30['mae_xtu'], '.4f')} / {_fmt(ta['mae_xtu'], '.4f')} c MAE($X_{{tr,u}}$)**, and **{_fmt(t30['mae_xtl'], '.4f')} / {_fmt(ta['mae_xtl'], '.4f')} c MAE($X_{{tr,l}}$)**."
+    )
+    lines.append(
+        f"- **Target-$C_l$, Compressibility & Inviscid Parity**: `NACA 2412` target-$C_l$ (`0.0..1.25` at `M = 0.2`) achieved "
+        f"`MAE(α) = {_fmt(cl24_p.get('mae_alpha'), '.4f')}°` and `MAE(Cd) = {_fmt(cl24_p.get('mae_cd_cnt'), '.2f')} counts`. "
+        f"Inviscid potential flow matched within `{min(inv_cls):.5f}–{max(inv_cls):.5f} Cl` and `<= {max(inv_cms):.5f} Cm`."
+    )
+    cl0_84_1e6 = data["suite_b"]["cl_zero"]["8412"].get("1e+06_M0.0", {})
+    if cl0_84_1e6.get("sf") and cl0_84_1e6.get("xf"):
+        sf_b, xf_b = cl0_84_1e6["sf"], cl0_84_1e6["xf"]
+        lines.append(
+            f"- **Zero-Lift Bifurcation Example**: On `NACA 8412` at `Re = 1e6, M = 0.0, Cl = 0.0`, "
+            f"SwiftFoil (`{sf_b['solver']}`) settled at `α = {sf_b['alpha']:.3f}°`, `Cd = {sf_b['cd']*1e4:.2f}` cnt while "
+            f"XFOIL 6.99 settled at `α = {xf_b['alpha']:.3f}°`, `Cd = {xf_b['cd']*1e4:.2f}` cnt."
+        )
+    if outliers:
+        lines.append(
+            f"- **Post-Stall / Bifurcation Outliers Driving Aggregate Drag RMSE** ({len(outliers)} paired points with $|\\Delta C_d| > 100$ counts):"
+        )
+        for item in outliers[:12]:
+            lines.append(f"  - {item}")
+        if len(outliers) > 12:
+            lines.append(f"  - *(plus {len(outliers) - 12} additional post-stall cliff points recorded in `xfoil_benchmark_results.json`)*")
+    lines.append("")
+
+    # Wall-Clock Runtime Notes
+    lines.append("## Wall-Clock Runtime Notes\n")
     fast_sf_times = [sa[k]["sf_ms"] / 1000.0 for k in ("naca0012", "naca2412", "cst_airfoil", "naca0012_flap")]
     fast_xf_times = [sa[k]["xf_ms"] / 1000.0 for k in ("naca0012", "naca2412", "cst_airfoil", "naca0012_flap")]
     slow_sf_entry = max(sa.values(), key=lambda item: item["sf_ms"])
+    lines.append("| Suite | SwiftFoil Total Wall Time (s) | XFOIL 6.99 Total Wall Time (s) |")
+    lines.append("| :--- | :---: | :---: |")
+    for sname, sst in suite_stats.items():
+        lines.append(f"| {sname} | {sst['sf_s']:.2f} | {sst['xf_s']:.2f} |")
+    lines.append(f"| **Total (Suites A–E)** | **{overall['sf_s']:.2f}** | **{overall['xf_s']:.2f}** |\n")
     lines.append(
-        f"- **High-Precision Attached & Separation-Bubble Physics**: Across the attached polar core (`-4° <= alpha <= +10°`), SwiftFoil reproduces XFOIL 6.99 closely in `Cl`, `Cd`, `Cm`, and free transition `Xtr`. On **Eppler 387** at `Re = 2e5, alpha = 6°`, SwiftFoil captures the laminar separation bubble displacement peak (`delta*`), predicting `Cl = {_fmt(e387_sf.get('cl'), '.4f')}` (`{_fmt(e387_xf.get('cl'), '.4f')}` in XFOIL), `Cd = {_fmt(e387_sf.get('cd'), '.5f')}` (`{_fmt(e387_xf.get('cd'), '.5f')}` in XFOIL), and `Xtr_u = {_fmt(e387_sf.get('xt_up'), '.3f')}` (`{_fmt(e387_xf.get('xt_up'), '.3f')}` in XFOIL)."
-    )
-    lines.append(
-        f"- **Superior Stall & Cliff Convergence**: Across all {tot_pts} viscous evaluations, SwiftFoil converged **{100.0 * tot_sf_phys / tot_pts:.1f}% ({tot_sf_phys}/{tot_pts})** purely in its coupled IBL solver (`IBL` / `IBL+NN`) and **{100.0 * tot_sf_all / tot_pts:.1f}% ({tot_sf_all}/{tot_pts})** with `AeroMoE` fallback, compared to **{100.0 * tot_xf / tot_pts:.1f}% ({tot_xf}/{tot_pts})** in XFOIL 6.99."
-    )
-    lines.append(
-        "- **Post-Stall / Bifurcation Branches Explain Aggregate Drag Outliers**: On high-camber **NACA 8412** near `alpha = -8°` (`Cl = 0.0` cliff), **NACA 4412** at `-12°..-14°`, and **NACA 23012** at `-12°`, multiple physically valid equilibrium branches exist (attached vs. massively separated lower-surface flow), where one solver settles on the attached branch (`Cd ~ 100–190` counts) while the other settles on the separated branch (`Cd ~ 1100+` counts). Both `Mach = 0.4` (`NACA 8412`) and `NACA 8412 Cl = 0.0` at `Re = 1e6` exhibit this exact branch bifurcation."
-    )
-    lines.append(
-        f"- **Environmental `-Tu` / `-ks` & `Ncrit` Parity**: Running SwiftFoil with `-Tu 0.002 -ks 0.0005` (`effective Ncrit = 4.985`) matched XFOIL configured at `N = 4.985` to **{_fmt(tu_ks_p.get('mae_cd_cnt'), '.2f')} counts MAE($C_d$)** and **{_fmt(tu_ks_p.get('mae_xtu'), '.4f')} c MAE($X_{{tr,u}}$)**."
-    )
-    lines.append(
-        f"- **Target-$C_l$, Compressibility, & Inviscid Parity**: `NACA 2412` Target-$C_l$ (`0.0..1.25` at `M = 0.2`) achieved `MAE(alpha) = {_fmt(cl24_p.get('mae_alpha'), '.4f')}°` and `MAE(Cd) = {_fmt(cl24_p.get('mae_cd_cnt'), '.2f')} counts`; Inviscid potential flow matched within `{min(inv_cls):.5f}–{max(inv_cls):.5f} Cl` and `<= {max(inv_cms):.5f} Cm`."
-    )
-    t30 = data["suite_d"]["trip_30"]["stats"]["phys"]
-    ta = data["suite_d"]["trip_asym"]["stats"]["phys"]
-    lines.append(
-        f"- **Forced Transition Trips (`--xtr`) XFOIL Parity**: Across symmetric (`Xtr = (0.30, 0.30)`) and asymmetric (`Xtr = (0.05, 0.50)`) trips on **NACA 2412**, SwiftFoil reproduces XFOIL 6.99 to **{_fmt(t30['mae_cd_cnt'], '.2f')} / {_fmt(ta['mae_cd_cnt'], '.2f')} counts MAE($C_d$)**, **{_fmt(t30['mae_xtu'], '.4f')} / {_fmt(ta['mae_xtu'], '.4f')} c MAE($X_{{tr,u}}$)**, and **{_fmt(t30['mae_xtl'], '.4f')} / {_fmt(ta['mae_xtl'], '.4f')} c MAE($X_{{tr,l}}$)** — clamping transition sharply at the requested trip while seamlessly yielding to natural $e^N$ transition whenever natural amplification reaches $N_{{crit}}$ upstream."
-    )
-    lines.append(
-        f"- **Wall-Clock Runtime**: On well-behaved airfoils (`NACA 0012`, `2412`, `CST Custom`, `NACA 0012 + Flap`), warmed SwiftFoil sweeps complete a 15–33 point polar in **{min(fast_sf_times):.1f}–{max(fast_sf_times):.1f} s** (vs. native Fortran `xfoil.exe`'s **{min(fast_xf_times):.1f}–{max(fast_xf_times):.1f} s**). Slowest Suite A polar: **{slow_sf_entry['label']}** in **{slow_sf_entry['sf_ms']/1000.0:.1f} s**.\n"
+        f"- On well-behaved Suite A airfoils (`NACA 0012`, `2412`, `CST Custom`, `NACA 0012 + Flap`), warmed SwiftFoil sweeps completed 15–33 point polars in "
+        f"**{min(fast_sf_times):.1f}–{max(fast_sf_times):.1f} s** vs. native Fortran `xfoil.exe`'s **{min(fast_xf_times):.1f}–{max(fast_xf_times):.1f} s**.\n"
+        f"- Slowest Suite A polar: **{slow_sf_entry['label']}** in **{slow_sf_entry['sf_ms']/1000.0:.1f} s** "
+        "(driven by high-camber negative-stall bifurcation retries and continuation sub-stepping).\n"
     )
 
-    REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
+    # Caveats & Limitations
+    lines.append("## Caveats, Limitations & Reference Behavior\n")
+    lines.append(
+        "> [!WARNING]\n"
+        "> **Multiple Equilibrium Branches Near Stall**: On high-camber airfoils (e.g., `NACA 8412` near `α = -8°` / `Cl = 0.0`, `NACA 4412` at `-12°..-14°`, `NACA 23012` at `-12°`), "
+        "both attached and massively separated equilibria can exist. When SwiftFoil and XFOIL land on opposite branches, drag differs by hundreds of counts (`~100–190` vs. `~1100+` counts), "
+        "dominating full-range `RMSE(Cd)` despite `<1–2` count agreement across attached conditions.\n"
+    )
+    lines.append(
+        "- **XFOIL 6.99 Reference Behavior**: `xfoil.exe` (XFOIL 6.99, © 2000 Mark Drela & Harold Youngren, GPL) is an external compiled Fortran reference binary — "
+        "not a SwiftFoil runtime dependency. It prints `PACC` polars rounded to 7 columns, occasionally skips non-converging stall points or hits the `30 s` subprocess timeout, "
+        "and restarts boundary layers with `INIT` when switching to the negative-`α` / negative-`Cl` branch.\n"
+        "- **Pure-IBL vs. Hybrid Solver Mode**: This report benchmarks SwiftFoil's **default hybrid mode** (`allow_amn=True`, `no_smart=False`), "
+        "keeping `AeroMoE` fallback points strictly separated from coupled physics metrics (`IBL` / `IBL+NN`). "
+        "When `AeroMoE_Net` is absent (or `--no-amn` is passed), SwiftFoil runs purely in `IBL` mode without neural pre-seeding or fallback.\n"
+        "- **Subsonic Compressibility Scope**: Suite C stops at `M = 0.6` (subsonic Kármán–Tsien compressibility); transonic shock-capturing is outside panel+IBL scope.\n"
+        "- **Exact-Zero Target Mapping**: Following `swiftfoil/cli.py`, exact `α = 0.0°` and `Cl = 0.0` sweep targets are perturbed to `0.001°` and `0.0001` respectively.\n"
+        "- **Single-Machine Timing**: Wall-clock timings reflect one local run (with Numba JIT warmed before Suite A) and include Python orchestration and `xfoil.exe` subprocess I/O overhead; they are not isolated microbenchmarks.\n"
+    )
+
+    # Reproduction
+    lines.append("## Reproducing This Benchmark\n")
+    lines.append("```bash")
+    lines.append("# Full benchmark against local xfoil.exe (regenerates JSON, all 7 plots, and both Markdown reports)")
+    lines.append("python run_xfoil_benchmark.py")
+    lines.append("")
+    lines.append("# Regenerate plots and Markdown reports from existing xfoil_benchmark_results.json (no xfoil.exe needed)")
+    lines.append("python run_xfoil_benchmark.py --replot")
+    lines.append("")
+    lines.append("# Re-run only Suite D (transition/trip/-Tu/-ks) and refresh plots + reports")
+    lines.append("python run_xfoil_benchmark.py --refresh-suite-d")
+    lines.append("```\n")
+    lines.append(
+        "> [!TIP]\n"
+        "> Place `xfoil.exe` in the repository root (or ensure `xfoil` is on your `PATH`). "
+        "`AeroMoE_Net` is optional; see [Installation Guide](INSTALLATION.md) for setup details.\n"
+    )
+
+    DOCS_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DOCS_REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
+
+    # ------------------------------------------------------------------
+    # Build concise root XFOIL_COMPARISON.md summary + pointer
+    # ------------------------------------------------------------------
+    root_lines: List[str] = []
+    root_lines.append("# SwiftFoil vs. XFOIL 6.99 — Benchmark Summary\n")
+    root_lines.append(
+        "> **Full report moved to [`docs/XFOIL_COMPARISON.md`](docs/XFOIL_COMPARISON.md).** "
+        "This root summary is kept for backwards compatibility with existing links and references.\n"
+    )
+    root_lines.append(
+        f"Benchmarked on commit `{meta['git_commit']}` against XFOIL `{meta['xfoil_version']}` (`{meta['xfoil_binary']}`) "
+        f"using identical 160-panel coordinates (`{amn_label}`, `{meta['timestamp_utc']}`).\n"
+    )
+    root_lines.append("## Headline Metrics (Suites A–E Viscous Sweeps)\n")
+    root_lines.append("| Metric | Full Range (All Paired Suites A–E) | Attached Core (Suite A, $-4^\\circ \\le \\alpha \\le +10^\\circ$) |")
+    root_lines.append("| :--- | :---: | :---: |")
+    root_lines.append(f"| Operating Points Evaluated | **{overall['n_req']}** | **{att['n']} paired** |")
+    root_lines.append(f"| XFOIL 6.99 Converged | **{overall['xf_conv']}/{overall['n_req']} ({_pct(overall['xf_conv'], overall['n_req'])})** | — |")
+    root_lines.append(f"| SwiftFoil Physics Converged (`IBL` / `IBL+NN`) | **{overall['sf_phys_conv']}/{overall['n_req']} ({_pct(overall['sf_phys_conv'], overall['n_req'])})** | — |")
+    root_lines.append(f"| SwiftFoil Total Converged (incl. `AeroMoE`) | **{overall['sf_total_conv']}/{overall['n_req']} ({_pct(overall['sf_total_conv'], overall['n_req'])})** | — |")
+    root_lines.append(f"| $\\text{{MAE}}(C_l)$ / $\\text{{RMSE}}(C_l)$ | **{_fmt(op['mae_cl'], '.4f')}** / {_fmt(op['rmse_cl'], '.4f')} | **{_fmt(att['mae_cl'], '.4f')}** / {_fmt(att['rmse_cl'], '.4f')} |")
+    root_lines.append(f"| $\\text{{MAE}}(C_d)$ / $\\text{{RMSE}}(C_d)$ (counts) | **{_fmt(op['mae_cd_cnt'], '.2f')}** / {_fmt(op['rmse_cd_cnt'], '.2f')} | **{_fmt(att['mae_cd_cnt'], '.2f')}** / {_fmt(att['rmse_cd_cnt'], '.2f')} |")
+    root_lines.append(f"| $\\text{{MAE}}(C_m)$ / $\\text{{RMSE}}(C_m)$ | **{_fmt(op['mae_cm'], '.4f')}** / {_fmt(op['rmse_cm'], '.4f')} | **{_fmt(att['mae_cm'], '.4f')}** / {_fmt(att['rmse_cm'], '.4f')} |")
+    root_lines.append(f"| $\\text{{MAE}}(X_{{tr,u}})$ / $\\text{{RMSE}}(X_{{tr,u}})$ (c) | **{_fmt(op['mae_xtu'], '.4f')}** / {_fmt(op['rmse_xtu'], '.4f')} | **{_fmt(att['mae_xtu'], '.4f')}** / {_fmt(att['rmse_xtu'], '.4f')} |\n")
+    root_lines.append(
+        "### Quick Links\n"
+        "- [Full Multi-Parameter Benchmark Report (`docs/XFOIL_COMPARISON.md`)](docs/XFOIL_COMPARISON.md)\n"
+        "- [Pure-IBL Formula Improvements (`docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md`)](docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md)\n"
+        "- [Benchmarks & Validation Hub (`docs/BENCHMARKS_AND_VALIDATION.md`)](docs/BENCHMARKS_AND_VALIDATION.md)\n"
+        "- [Raw Benchmark Data (`xfoil_benchmark_results.json`)](xfoil_benchmark_results.json)\n"
+    )
+    root_lines.append("### Comparison Plots\n")
+    root_lines.append(f"![NACA Families Polars]({plot_paths['fig1']})\n")
+    root_lines.append(
+        f"- [01 — NACA Families Polars]({plot_paths['fig1']})\n"
+        f"- [02 — Custom CST, .dat, and Flapped Airfoils]({plot_paths['fig2']})\n"
+        f"- [03 — Reynolds Number & Zero-Lift Sweep]({plot_paths['fig3']})\n"
+        f"- [04 — Mach Compressibility Sweep]({plot_paths['fig4']})\n"
+        f"- [05 — Transition, Forced Trips & `-Tu`/`-ks` Sync]({plot_paths['fig5']})\n"
+        f"- [06 — Target-$C_l$ Mode & Inviscid Parity]({plot_paths['fig6']})\n"
+        f"- [07 — Boundary-Layer Profiles & Runtime Summary]({plot_paths['fig7']})\n"
+    )
+    root_lines.append("```bash\npython run_xfoil_benchmark.py\n```\n")
+    ROOT_REPORT_PATH.write_text("\n".join(root_lines), encoding="utf-8")
 
 
 if __name__ == "__main__":
@@ -1211,6 +1746,7 @@ if __name__ == "__main__":
     if "--refresh-suite-d" in sys.argv and RESULTS_JSON.exists():
         warmup_swiftfoil()
         results = _restore_float_keys(json.loads(RESULTS_JSON.read_text(encoding="utf-8")))
+        results["metadata"] = _collect_metadata()
         results["suite_d"] = run_suite_d()
         RESULTS_JSON.write_text(json.dumps(results, indent=2), encoding="utf-8")
     elif "--replot" in sys.argv and RESULTS_JSON.exists():
@@ -1219,4 +1755,4 @@ if __name__ == "__main__":
         results = run_all_benchmarks()
     plots = generate_plots(results)
     write_markdown_report(results, plots)
-    print(f"[DONE] Wrote {REPORT_PATH} and {len(plots)} figures.")
+    print(f"[DONE] Wrote {DOCS_REPORT_PATH}, {ROOT_REPORT_PATH}, and {len(plots)} figures.")

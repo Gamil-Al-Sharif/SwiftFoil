@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+message: "If you use SwiftFoil in your research, software, or coursework, please cite it using the metadata below."
+title: "SwiftFoil: High-Performance Coupled Inviscid/Viscous Airfoil Panel & Integral Boundary Layer Solver"
+version: "1.0.0"
+date-released: "2026-12-19"
+license: MIT
+type: software
+authors:
+  - family-names: "Al-Sharif"
+    given-names: "Gamil Abdullah"
+    email: "mely104haja@gmail.com"
+    affiliation: "Department of Mechanical Engineering, Sana'a University, Yemen"
+  - family-names: "Al-Wazir"
+    given-names: "Yahya Abdullah"
+    email: "mely104haja@gmail.com"
+    affiliation: "Department of Mechanical Engineering, Sana'a University, Yemen"
+repository-code: "https://github.com/Gamil-Al-Sharif/SwiftFoil"
+url: "https://github.com/Gamil-Al-Sharif/SwiftFoil"
+keywords:
+  - aerodynamics
+  - airfoil
+  - panel method
+  - integral boundary layer
+  - XFOIL
+  - mfoil
+  - Numba
+  - adjoint sensitivity
+references:
+  - type: software
+    title: "mfoil: A Subsonic Airfoil Analysis Code"
+    authors:
+      - family-names: "Fidkowski"
+        given-names: "Krzysztof J."
+    year: 2023
+    license: MIT
+    url: "https://websites.umich.edu/~kfid/codes.html"
+  - type: software
+    title: "XFOIL: Subsonic Airfoil Development System (v6.99)"
+    authors:
+      - family-names: "Drela"
+        given-names: "Mark"
+      - family-names: "Youngren"
+        given-names: "Harold"
