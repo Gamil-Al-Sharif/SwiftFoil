@@ -931,47 +931,55 @@ def _solve_sweep_point(
     else:
         foil.setoper(alpha=run_a, Re=run_r, Ma=run_m, visc=visc_flag)
 
-    try:
-        foil.solve(smart_step=False)
-    except Exception:
-        foil.glob.conv = False
-
-    if not foil.glob.conv and visc_flag and not no_smart and saved_state is not None:
-        (
-            foil.glob.U,
-            foil.vsol.turb,
-            foil.vsol.Xt,
-            saved_ueinv,
-            foil._last_conv_alpha,
-            foil._last_conv_cond,
-        ) = (
-            saved_state[0].copy(),
-            saved_state[1].copy(),
-            saved_state[2].copy(),
-            saved_state[3],
-            saved_state[4],
-            saved_state[5],
-        )
-        if saved_ueinv is not None:
-            foil.vsol.ueinv_prev = saved_ueinv.copy()
-        foil.glob.conv = True
-        foil.post.is_neural_result = False
+    if visc_flag and not no_smart:
+        if saved_state is not None:
+            # Fast path: single warm continuation attempt before smart_step recovery
+            try:
+                foil.solve(smart_step=False)
+            except Exception:
+                foil.glob.conv = False
+            if not foil.glob.conv:
+                (
+                    foil.glob.U,
+                    foil.vsol.turb,
+                    foil.vsol.Xt,
+                    saved_ueinv,
+                    foil._last_conv_alpha,
+                    foil._last_conv_cond,
+                ) = (
+                    saved_state[0].copy(),
+                    saved_state[1].copy(),
+                    saved_state[2].copy(),
+                    saved_state[3],
+                    saved_state[4],
+                    saved_state[5],
+                )
+                if saved_ueinv is not None:
+                    foil.vsol.ueinv_prev = saved_ueinv.copy()
+                foil.glob.conv = True
+                foil.post.is_neural_result = False
+                try:
+                    foil.solve(smart_step=True)
+                except Exception:
+                    foil.glob.conv = False
+        else:
+            # No warm physics state (e.g., first point or after AeroMoE fallback):
+            # go straight to smart_step=True to avoid duplicating cold pure/NN solves.
+            try:
+                foil.solve(smart_step=True)
+            except Exception:
+                foil.glob.conv = False
+    else:
         try:
-            foil.solve(smart_step=True)
+            foil.solve(smart_step=False)
         except Exception:
             foil.glob.conv = False
 
-    if not foil.glob.conv and visc_flag and sweep_mode in ("alpha", "cl"):
-        _retry_with_neural_init(foil, sweep_mode, nres, idx)
+        if not foil.glob.conv and visc_flag and sweep_mode in ("alpha", "cl"):
+            _retry_with_neural_init(foil, sweep_mode, nres, idx)
 
-    if not foil.glob.conv and visc_flag and no_smart:
-        foil.solve_pure_amn()
-
-    if not foil.glob.conv and visc_flag and not no_smart and saved_state is None:
-        try:
-            foil.solve(smart_step=True)
-        except Exception:
-            foil.glob.conv = False
+        if not foil.glob.conv and visc_flag and no_smart:
+            foil.solve_pure_amn()
 
     display_val = 0.0 if abs(float(val)) < 1e-4 else float(val)
     res = _build_sweep_result(
@@ -1129,7 +1137,9 @@ def run_sweep(
 
     results_by_idx: Dict[int, Optional[dict]] = {}
     physics_ckpts: Dict[int, Any] = {}
+    tried_pass2_pairs = set()
     prev_physics = False
+    prev_phys_idx: Optional[int] = None
 
     for step_k, idx in enumerate(branch_order):
         if step_k == neg_start_pos and 0 < neg_start_pos < n_pts:
@@ -1138,13 +1148,16 @@ def run_sweep(
                 foil.glob.conv = True
                 foil.post.is_neural_result = False
                 prev_physics = True
+                prev_phys_idx = anchor_idx
             else:
                 prev_physics = False
+                prev_phys_idx = None
 
         val = float(sweep_vals[idx])
         run_a, run_c, run_r, run_m = _resolve_sweep_targets(
             val, sweep_mode, base_alpha, base_cl, base_re, base_ma
         )
+        warm_from_idx = prev_phys_idx if prev_physics else None
         res, prev_physics = _solve_sweep_point(
             foil,
             val=val,
@@ -1162,6 +1175,11 @@ def run_sweep(
         results_by_idx[idx] = res
         if prev_physics:
             physics_ckpts[idx] = foil._snapshot_viscous_state()
+            prev_phys_idx = idx
+        else:
+            if warm_from_idx is not None:
+                tried_pass2_pairs.add((idx, warm_from_idx))
+            prev_phys_idx = None
         _print_sweep_row(res, val, sweep_mode, has_flap, visc_flag)
 
     pass2_improved = False
@@ -1172,11 +1190,12 @@ def run_sweep(
                 cur_res = results_by_idx.get(idx)
                 if cur_res is not None and cur_res.get("solver") != "AeroMoE":
                     continue
-                nbrs = [j for j in physics_ckpts if abs(j - idx) == 1]
+                nbrs = [j for j in physics_ckpts if abs(j - idx) == 1 and (idx, j) not in tried_pass2_pairs]
                 if not nbrs:
-                    nbrs = [j for j in physics_ckpts if abs(j - idx) == 2]
+                    nbrs = [j for j in physics_ckpts if abs(j - idx) == 2 and (idx, j) not in tried_pass2_pairs]
                 nbrs.sort(key=lambda j: abs(float(sweep_vals[j]) - float(sweep_vals[idx])))
                 for j in nbrs[:2]:
+                    tried_pass2_pairs.add((idx, j))
                     foil._restore_viscous_state(physics_ckpts[j])
                     foil.glob.conv = True
                     foil.post.is_neural_result = False

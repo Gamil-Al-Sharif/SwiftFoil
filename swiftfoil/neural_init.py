@@ -558,8 +558,12 @@ def _compute_viscous_ue_and_stag(M, interp_sides, Nsys: int) -> np.ndarray:
                 ue_bal[sf_i] = ue_nn[sf_i] if idx >= le_idx else max(abs(ue_bal[sf_i]), 1e-3)
 
     if len(M.vsol.Is) > 2 and len(M.vsol.Is[2]) > 0:
-        iw = M.vsol.Is[2]
-        ue_bal[iw] = np.maximum(ue_bal[iw], 1e-3)
+        iw = np.asarray(M.vsol.Is[2], dtype=int)
+        # Avoid creating a near-zero cliff in the near-wake when explicit
+        # transpiration dips negative behind large separated delta*.
+        bad_wake = ue_bal[iw] < 0.2 * vinf_act
+        if np.any(bad_wake):
+            ue_bal[iw[bad_wake]] = np.maximum(ue_nn[iw[bad_wake]], 0.5 * vinf_act)
 
     return ue_bal
 
@@ -662,9 +666,15 @@ def apply_neural_overlay(M, thwaites_success: bool = True, res: Optional[dict] =
                 else:
                     dx_st = xi[1] - xi[0]
                     rx_st = xi[1] / max(xi[0], 1e-12)
+                    K_lin = ue[0] / max(xi[0], 1e-12)
+                    K_1 = ue[1] / max(xi[1], 1e-12)
                     K = (rx_st / max(dx_st, 1e-12)) * ue[0] - (1.0 / max(rx_st * dx_st, 1e-12)) * ue[1]
                     if K <= 1e-3:
-                        K = ue[0] / max(xi[0], 1e-12)
+                        K = K_lin if K_lin > 1e-3 else K_1
+                    elif xi[0] < 0.25 * xi[1] and K < 0.35 * K_1:
+                        # Guard against 2-point extrapolation collapse when the
+                        # first station sits very close to the shifted stagnation point.
+                        K = K_1
                 th, ds = thwaites_init(max(K, 1e-4), nu)
                 i0 = 1 if hitstag else 0
                 xst = max(float(xi[i0]), 1e-6)

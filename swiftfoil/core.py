@@ -209,6 +209,7 @@ class SwiftFoil:
         self._last_conv_alpha: Optional[float] = None
         self._exhausted_cliff_dirs: dict = {}
         self._exhausted_cliff_leaps: set = set()
+        self._tried_leap_alphas: dict = {}
         self._env_geo_cache = None
         self._env_geo_cache_sig = None
         self._npanel_init: int = int(npanel)
@@ -840,6 +841,28 @@ class SwiftFoil:
         set_wake_gap(self)
         rebuild_ue_m(self)
 
+    def _cliff_key(self, a_val: float):
+        """Condition- and sign-scoped key for tracking stall-wall cliffs."""
+        return (
+            round(float(self.oper.Re), 1),
+            round(float(self.oper.Ma), 4),
+            round(float(self.param.ncrit), 3),
+            round(float(self.param.xtr_upper), 4),
+            round(float(self.param.xtr_lower), 4),
+            1 if a_val >= 0.0 else -1,
+        )
+
+    def _clear_exhausted_cliff_if_past(self, a_val: float) -> None:
+        """Clear a recorded cliff wall once a physics solve converges beyond it."""
+        if not hasattr(self, "_exhausted_cliff_dirs"):
+            return
+        ckey = self._cliff_key(a_val)
+        prev_wall = self._exhausted_cliff_dirs.get(ckey)
+        if prev_wall is not None and a_val * prev_wall >= 0.0 and abs(a_val) >= abs(prev_wall):
+            self._exhausted_cliff_dirs.pop(ckey, None)
+            if hasattr(self, "_tried_leap_alphas"):
+                self._tried_leap_alphas.pop(ckey, None)
+
     def _smart_step_alpha(self):
         from .viscous import solve_viscous
 
@@ -902,13 +925,16 @@ class SwiftFoil:
         # PHASE 1: PURE MATH DIRECT SOLVE
         # Extremely fast for attached flows (alpha < 7 deg)
         # -------------------------------------------------------------
+        tried_cold = set()
         self.oper.use_neural = False
         verb_backup = self.param.verb
         self.param.verb = 0
         try:
             self.oper.initbl = True
+            tried_cold.add((round(float(target_alpha), 3), False))
             solve_viscous(self)
             if self.glob.conv:
+                self._clear_exhausted_cliff_if_past(target_alpha)
                 self.param.verb = verb_backup
                 return
             if float(getattr(self.oper, "Re", 1e6)) < 5e3 and orig_relax > 0.45:
@@ -917,6 +943,7 @@ class SwiftFoil:
                 self.param.niglob = max(120, orig_niglob)
                 solve_viscous(self)
                 if self.glob.conv:
+                    self._clear_exhausted_cliff_if_past(target_alpha)
                     self.param.verb, self.param.niglob, self.param.relax = (
                         verb_backup,
                         orig_niglob,
@@ -943,6 +970,7 @@ class SwiftFoil:
         if in_nn:
             self.oper.use_neural = True
             self.param.verb = 0
+            tried_cold.add((round(float(target_alpha), 3), True))
 
             # Try with adaptive relaxations while respecting user iteration budget
             for relax_val, max_iter in [(0.65, max(100, orig_niglob)), (0.45, max(110, orig_niglob))]:
@@ -952,6 +980,7 @@ class SwiftFoil:
                     self.oper.initbl = True
                     solve_viscous(self)
                     if self.glob.conv:
+                        self._clear_exhausted_cliff_if_past(target_alpha)
                         (
                             self.oper.use_neural,
                             self.param.verb,
@@ -965,6 +994,12 @@ class SwiftFoil:
                         return
                 except Exception:
                     pass
+                # Skip damped retry if residual is non-finite or blew up severely
+                r_vec = getattr(self.glob, "R", None)
+                if r_vec is None or len(r_vec) == 0 or not np.all(np.isfinite(r_vec)):
+                    break
+                if float(np.sqrt(np.mean(r_vec * r_vec))) > 1e2:
+                    break
 
         (
             self.oper.use_neural,
@@ -1077,13 +1112,28 @@ class SwiftFoil:
         self.param.niglob = seed_niglob
         anchor_alpha = None
 
-        def _try_seed_list(seed_list):
+        ckey = self._cliff_key(target_alpha)
+        prev_wall = self._exhausted_cliff_dirs.get(ckey)
+        wall_exhausted = (
+            prev_wall is not None
+            and abs(target_alpha) > abs(prev_wall) + 0.25
+            and (target_alpha * prev_wall >= 0.0)
+        )
+        if not hasattr(self, "_tried_leap_alphas") or not isinstance(self._tried_leap_alphas, dict):
+            self._tried_leap_alphas = {}
+        hist_failed = self._tried_leap_alphas.setdefault(ckey, set())
+
+        def _try_seed_list(seed_list, use_hist=False):
             for seed in seed_list:
                 if in_nn:
                     order = [True, False] if abs(seed) >= 6.5 else [False, True]
                 else:
                     order = [False]
                 for use_neural in order:
+                    key_try = (round(float(seed), 3), bool(use_neural))
+                    if key_try in tried_cold or (use_hist and key_try in hist_failed):
+                        continue
+                    tried_cold.add(key_try)
                     self.oper.alpha, self.oper.use_neural, self.oper.initbl = (
                         seed,
                         use_neural,
@@ -1096,45 +1146,41 @@ class SwiftFoil:
                             return seed
                     except Exception:
                         pass
+                    if use_hist:
+                        hist_failed.add(key_try)
             return None
 
-        def _cliff_key(a_val: float):
-            return (
-                round(float(self.oper.Re), 1),
-                round(float(self.oper.Ma), 4),
-                round(float(self.param.ncrit), 3),
-                round(float(self.param.xtr_upper), 4),
-                round(float(self.param.xtr_lower), 4),
-                1 if a_val >= 0.0 else -1,
-            )
+        # When past an exhausted cliff wall, only try local seeds beyond that wall
+        # (and cap count) so we do not re-anchor on the dead side or stall waiting.
+        if wall_exhausted:
+            search_local_seeds = [
+                s for s in local_seeds
+                if s * prev_wall >= 0.0 and abs(s) > abs(prev_wall) + 0.05
+            ][:2]
+        else:
+            search_local_seeds = local_seeds
 
-        ckey = _cliff_key(target_alpha)
-        prev_wall = self._exhausted_cliff_dirs.get(ckey)
-        wall_exhausted = (
-            prev_wall is not None
-            and abs(target_alpha) > abs(prev_wall) + 1.0
-            and (target_alpha * prev_wall >= 0.0)
-        )
-
-        anchor_alpha = _try_seed_list(local_seeds)
+        anchor_alpha = _try_seed_list(search_local_seeds, use_hist=wall_exhausted)
         if anchor_alpha is not None:
-            self._exhausted_cliff_dirs.pop(ckey, None)
+            self._clear_exhausted_cliff_if_past(anchor_alpha)
             base_established = True
         elif wall_exhausted:
-            # Earlier sweep point hit a bifurcation wall; attempt a one-time leap past prev_wall
-            leap_tried = getattr(self, "_exhausted_cliff_leaps", None)
-            if leap_tried is None:
-                self._exhausted_cliff_leaps = set()
-                leap_tried = self._exhausted_cliff_leaps
-            if ckey not in leap_tried:
-                leap_a = self._leap_alpha_cliff(prev_wall, target_alpha, orig_niglob, orig_relax)
-                if leap_a is not None:
-                    self._exhausted_cliff_dirs.pop(ckey, None)
-                    anchor_alpha = leap_a
-                    base_established = True
-                else:
-                    leap_tried.add(ckey)
-                    base_established = False
+            # Earlier sweep point hit a bifurcation wall; attempt new leap candidates
+            # past prev_wall without re-running already-failed cold candidates.
+            leap_a = self._leap_alpha_cliff(
+                prev_wall,
+                target_alpha,
+                orig_niglob,
+                orig_relax,
+                tried_cold=tried_cold,
+                ckey=ckey,
+            )
+            if leap_a is not None:
+                self._exhausted_cliff_dirs.pop(ckey, None)
+                if hasattr(self, "_tried_leap_alphas"):
+                    self._tried_leap_alphas.pop(ckey, None)
+                anchor_alpha = leap_a
+                base_established = True
             else:
                 base_established = False
         elif (
@@ -1192,7 +1238,8 @@ class SwiftFoil:
             self.param.niglob = orig_niglob
 
             current_alpha = self._run_continuation_loop(
-                anchor_alpha, target_alpha, step, min_step, max_step
+                anchor_alpha, target_alpha, step, min_step, max_step,
+                tried_cold=tried_cold, ckey=ckey,
             )
 
         self.oper.use_neural, self.param.verb, self.param.niglob, self.param.relax, self.oper.alpha = (
@@ -1713,6 +1760,8 @@ class SwiftFoil:
         target_val: float,
         orig_niglob: int,
         orig_relax: float,
+        tried_cold: Optional[set] = None,
+        ckey=None,
     ) -> Optional[float]:
         """Try hopping across a stall bifurcation onto an equilibrium branch beyond current_val."""
         from .viscous import solve_viscous
@@ -1726,7 +1775,19 @@ class SwiftFoil:
             delta = (snapped - current_val) * direction
             if 0.6 <= delta <= max_leap and abs(snapped) <= 25.0:
                 candidates.append(float(snapped))
-        candidates = list(dict.fromkeys(candidates))[:5]
+        # Ensure the requested target (and a snapped neighbor) are always eligible when leaping far past prev_wall
+        tgt_snapped = round(float(target_val) * 4.0) / 4.0
+        for extra_a in (float(target_val), float(tgt_snapped)):
+            delta = (extra_a - current_val) * direction
+            if 0.6 <= delta <= max_leap and abs(extra_a) <= 25.0:
+                candidates.append(extra_a)
+        candidates = list(dict.fromkeys(candidates))
+
+        if ckey is None:
+            ckey = self._cliff_key(target_val)
+        if not hasattr(self, "_tried_leap_alphas") or not isinstance(self._tried_leap_alphas, dict):
+            self._tried_leap_alphas = {}
+        hist_failed = self._tried_leap_alphas.setdefault(ckey, set())
 
         leap_niglob = max(orig_niglob, 120)
         in_nn = self._neural_enabled()
@@ -1735,17 +1796,26 @@ class SwiftFoil:
             self.glob.U.ndim == 2
             and self.wake.N > 0
             and self.glob.U.shape[1] == (self.foil.N + self.wake.N)
+            and getattr(self, "_last_conv_alpha", None) is not None
         )
         warm_ckpt = self._snapshot_viscous_state() if has_warm else None
         self.param.verb = 0
         try:
             nn_modes = (True, False) if in_nn else (False,)
             for use_nn in nn_modes:
+                n_tried_mode = 0
                 for leap_a in candidates:
+                    if n_tried_mode >= 5:
+                        break
                     test_a = 0.001 if abs(leap_a) < 1e-4 else leap_a
+                    key_cold = (round(float(test_a), 3), bool(use_nn))
+                    skip_cold = (tried_cold is not None and key_cold in tried_cold) or (key_cold in hist_failed)
                     # For pure IBL leaps try warm continuation across the cliff before cold init
                     init_modes = (False, True) if ((not use_nn) and warm_ckpt is not None) else (True,)
+                    did_try_any = False
                     for initbl in init_modes:
+                        if initbl and skip_cold:
+                            continue
                         if (not initbl) and warm_ckpt is not None:
                             self._restore_viscous_state(warm_ckpt)
                         self.oper.givencl = False
@@ -1755,6 +1825,7 @@ class SwiftFoil:
                         self.oper.use_neural = use_nn
                         self.param.niglob = leap_niglob
                         self.param.relax = 0.7 if use_nn else orig_relax
+                        did_try_any = True
                         try:
                             solve_viscous(self)
                         except Exception:
@@ -1762,13 +1833,20 @@ class SwiftFoil:
                         self.oper.use_neural = False
                         if self.glob.conv:
                             return float(test_a)
+                        if initbl:
+                            if tried_cold is not None:
+                                tried_cold.add(key_cold)
+                            hist_failed.add(key_cold)
+                    if did_try_any:
+                        n_tried_mode += 1
         finally:
             self.param.verb = saved_verb
             self.oper.use_neural = False
         return None
 
     def _run_continuation_loop(
-        self, current_val, target_val, step, min_step, max_step, mode="alpha"
+        self, current_val, target_val, step, min_step, max_step, mode="alpha",
+        tried_cold: Optional[set] = None, ckey=None,
     ):
         """Optimized physics checkpoint loop without redundant re-solves, with Secant Predictor."""
         import time
@@ -1948,7 +2026,10 @@ class SwiftFoil:
                 if (self.fail_count >= 4 and abs(step) < 0.25) or (_wall_hits >= 5 and abs(target_val - current_val) > 1.0) or (_total_fails >= 6 and abs(target_val - current_val) > 1.0):
                     if mode == "alpha" and at_wall and _cliff_leaps == 0 and abs(target_val - current_val) > 0.05:
                         _cliff_leaps += 1
-                        leap_a = self._leap_alpha_cliff(current_val, target_val, orig_niglob, orig_relax)
+                        leap_a = self._leap_alpha_cliff(
+                            current_val, target_val, orig_niglob, orig_relax,
+                            tried_cold=tried_cold, ckey=ckey,
+                        )
                         if leap_a is not None:
                             current_val = leap_a
                             best_ckpt = self._snapshot_viscous_state()
@@ -1963,16 +2044,8 @@ class SwiftFoil:
                             step = (1.0 if target_val > current_val else -1.0) * min(0.5, abs(target_val - current_val))
                             continue
                     if mode == "alpha" and self._apply_pure_neural_fallback(target_val):
-                        if at_wall and hasattr(self, "_exhausted_cliff_dirs"):
-                            ckey = (
-                                round(float(self.oper.Re), 1),
-                                round(float(self.oper.Ma), 4),
-                                round(float(self.param.ncrit), 3),
-                                round(float(self.param.xtr_upper), 4),
-                                round(float(self.param.xtr_lower), 4),
-                                1 if target_val >= 0.0 else -1,
-                            )
-                            self._exhausted_cliff_dirs[ckey] = float(current_val)
+                        if (at_wall or abs(step) < 0.25) and hasattr(self, "_exhausted_cliff_dirs"):
+                            self._exhausted_cliff_dirs[self._cliff_key(target_val)] = float(current_val)
                         if self.param.verb > 0:
                             print(f"[!] Bisection stalled at {current_val:.2f} deg. Deploying AeroMoE_Net Fallback for {target_val} deg.")
                         current_val = target_val
@@ -2040,6 +2113,8 @@ class SwiftFoil:
                             if mode == "alpha" and self._apply_pure_neural_fallback(
                                 target_val
                             ):
+                                if hasattr(self, "_exhausted_cliff_dirs"):
+                                    self._exhausted_cliff_dirs[self._cliff_key(target_val)] = float(current_val)
                                 if self.param.verb > 0:
                                     print(
                                         f"[+] Deployed Pure Neural Fallback for mathematically intractable point at {target_val} deg"
@@ -2373,6 +2448,10 @@ class SwiftFoil:
         self._last_conv_alpha = None
         if hasattr(self, "_exhausted_cliff_dirs") and isinstance(self._exhausted_cliff_dirs, dict):
             self._exhausted_cliff_dirs.clear()
+        if hasattr(self, "_exhausted_cliff_leaps") and isinstance(self._exhausted_cliff_leaps, set):
+            self._exhausted_cliff_leaps.clear()
+        if hasattr(self, "_tried_leap_alphas") and isinstance(self._tried_leap_alphas, dict):
+            self._tried_leap_alphas.clear()
         if hasattr(self, "_neural_geo_cache") and isinstance(self._neural_geo_cache, dict):
             self._neural_geo_cache.clear()
         self.isol, self.vsol, self.glob, self.post = Isol(), Vsol(), Glob(), Post()
