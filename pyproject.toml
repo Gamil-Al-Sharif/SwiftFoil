@@ -25,6 +25,9 @@ app = [
 dev = [
     "pytest>=8.0",
 ]
+amn = [
+    "aeromoe-net @ git+https://github.com/Gamil-Al-Sharif/AeroMoE_Net.git",
+]
 
 [project.scripts]
 swiftfoil = "swiftfoil.cli:main"

@@ -232,10 +232,14 @@ class SwiftFoil:
         from .geometry import analyze_geometry
 
         n_pts = int(getattr(self.foil, "N", 0))
+        flap_spec = getattr(self, "_flap_spec", None)
+        flap_sig = (round(float(flap_spec[0][0]), 5), round(float(flap_spec[1]), 4)) if flap_spec is not None else None
         sig = (
             n_pts,
-            float(self.foil.x[0, 0]) if n_pts else 0.0,
-            float(self.foil.x[1, n_pts // 2]) if n_pts else 0.0,
+            round(float(self.foil.x[0, 0]), 6) if n_pts else 0.0,
+            round(float(self.foil.x[1, 0]), 6) if n_pts else 0.0,
+            round(float(self.foil.x[1, n_pts // 2]), 6) if n_pts else 0.0,
+            flap_sig,
         )
         if getattr(self, "_env_geo_cache_sig", None) != sig or self._env_geo_cache is None:
             self._env_geo_cache = analyze_geometry(self)
@@ -246,6 +250,19 @@ class SwiftFoil:
         c_max = float(g.get("c_max", 0.0))
         x_c_max = float(g.get("x_c_max", 0.4))
         le_radius = float(g.get("le_radius", 0.015))
+        flap_a0_shift = 0.0
+        if flap_spec is not None and abs(float(flap_spec[1])) > 1e-4:
+            # Remove TE drop bias from c_max and apply thin-airfoil flap zero-lift shift
+            xh = float(np.clip(flap_spec[0][0], 0.05, 0.98))
+            eta = float(flap_spec[1])
+            theta_f = float(np.arccos(np.clip(2.0 * xh - 1.0, -1.0, 1.0)))
+            flap_eff = 1.0 - theta_f / np.pi + float(np.sin(theta_f)) / np.pi
+            flap_a0_shift = -flap_eff * eta
+            if x_c_max > 0.85:
+                c_max = 0.0
+                x_c_max = 0.4
+            elif flap_a0_shift * c_max < 0.0 and c_max < 0.0:
+                c_max = abs(c_max)
 
         re = max(float(getattr(self.oper, "Re", 1e6)), 1e3)
         ma = float(np.clip(getattr(self.oper, "Ma", 0.0), 0.0, 0.85))
@@ -261,6 +278,7 @@ class SwiftFoil:
                 + 18.42769 * (ma * ma)
             )
             - 0.12868
+            + flap_a0_shift
         )
         dcl_da = (2.0 * np.pi * (np.pi / 180.0) / beta) * (
             1.10408
@@ -1036,7 +1054,7 @@ class SwiftFoil:
                 same_side_attach = round(float(np.sign(target_alpha) * 4.0), 3)
                 backup_seeds = [target_alpha / 2.0, same_side_attach, 0.0]
             else:
-                backup_seeds = []
+                backup_seeds = [0.001, round(float(np.clip(env_a0 + 0.5 * (target_alpha - env_a0), -10.0, 10.0)), 3)]
 
         max_local = 4 if abs(target_alpha) <= 10.5 else 2
         local_seeds = [
@@ -1858,6 +1876,11 @@ class SwiftFoil:
                 U_guess[0, :] = np.maximum(U_guess[0, :], 1e-6)  # Theta must be positive
                 U_guess[1, :] = np.maximum(U_guess[1, :], 1.05 * U_guess[0, :])  # H > 1.05
                 U_guess[2, :] = np.maximum(U_guess[2, :], 1e-5)  # CT must be positive
+                if self.param.Minf > 0.0:
+                    from .viscous import _kt_max_ue
+
+                    max_ue = _kt_max_ue(self.param, 0.90)
+                    U_guess[3, :] = np.clip(U_guess[3, :], -max_ue, max_ue)
 
                 self.glob.U = U_guess
             else:

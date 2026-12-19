@@ -273,3 +273,26 @@ Targeted diagnosis of the remaining Pure-IBL failure modes in `cand7_final_ibl.j
 - **Regime breakdown (`cand15_final_ibl.json`):** `low_re` **`100.00%` (`168/168`)** (`58.63` mean iters, `774.5 ms` median, `Cl MAE = 0.01996`), `cruise` **`97.62%` (`164/168`)** (`111.21` mean iters, `1832.1 ms` median, `Cl MAE = 0.01117`), `compressible` **`69.05%` (`116/168`)** (`+7.74 pp` vs `cand7`, `+16.07 pp` vs `baseline`, `Cl MAE = 0.00880`), `forced_trip` **`100.00%` (`168/168`)** (`40.15` mean iters, `637.3 ms` median, `Cl MAE = 0.00825`).
 - **Failure-mode shift (`cand7 -> cand15`):** `limit-cycle` drops **`25 -> 5 (-20)`** and `stagnation` drops `8 -> 7` (`timeout: 37 -> 39`, `NaN: 3 -> 5`).
 - **Rejected follow-up variants:** Unconditional `PchipInterpolator` degraded smooth NACA/S1223 accuracy (`Cl MAE = 0.01542`, `87.35%`); zeroing `xt_U1`/`xt_U2` at transition clamps broke root recovery; `Re >= 3e5` / `Minf >= 0.2` transition-advance gates broke `NACA 9412 -6 deg` hysteresis or slowed `NACA 8412 Ma=0.2 Cl=0` past the 30s CI cap.
+
+---
+
+## 7. `AeroMoE_Net` Decoupling & Compressible Continuation Audit (`work_data/cand16_final_ibl.json`)
+
+1. **`AeroMoE_Net` Repository Decoupling (`pyproject.toml`, `swiftfoil/neural_init.py`):**
+   - Removed the tracked legacy `AeroMoE_Net/` directory (`9` files via `git rm -r -f AeroMoE_Net`).
+   - Added optional `[project.optional-dependencies] amn = ["aeromoe-net @ git+https://github.com/Gamil-Al-Sharif/AeroMoE_Net.git"]` to `pyproject.toml`.
+   - Updated `swiftfoil/neural_init.py` discovery strictly to external installed `aeromoe_net`, `AeroMoE_Net_path.txt`, or sibling `../AeroMoE_Net` checkout (verified active resolution to sibling `AeroMoE_Net` and graceful `--no-amn` messaging when absent).
+2. **Karman–Tsien Edge-Velocity Guard on Continuation & Initialization (`swiftfoil/viscous.py`, `swiftfoil/core.py`):**
+   - Extracted `_kt_max_ue(param, uk_frac=0.90)` in `swiftfoil/viscous.py` and applied `M.glob.U[3, :]` clipping inside `init_boundary_layer` (`not M.oper.initbl` incremental `ueinv` updates when `Minf > 0.0`) and `U_guess[3, :]` clipping inside `core.py::_run_continuation_loop` (`Minf > 0.0`), preventing warm-continuation extrapolations at $M_\infty = 0.55$ from driving $c^2 \to 10^{-6}$.
+   - Updated `_estimate_envelope` in `swiftfoil/core.py` with flapped-geometry zero-lift shift and cache key (`x[1, 0]`, `_flap_spec`), plus `[0.001, ...]` low-AoA backup seeding in `_smart_step_alpha`.
+3. **Pure-IBL Benchmark (`cand16_final_ibl.json` vs. `cand15_final_ibl.json` & `baseline_ibl.json`):**
+
+| Artifact | Conv % (Count) | Mean Iters | P95 Iters | Median ms | Mean ms | Cl MAE | Cd MAE (cnt) | Cm MAE | Matched $N$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`baseline_ibl.json`** | `86.01%` (`578/672`) | `186.84` | `922.60` | `2628.6` | `12690.5` | `0.01284` | `15.78` | `0.00276` | `527` |
+| **`work_data/cand15_final_ibl.json`** | `91.67%` (`616/672`) | `197.56` | `1090.50` | `1124.7` | `7686.1` | `0.01256` | `15.42` | `0.00268` | `559` |
+| **`work_data/cand16_final_ibl.json`** | `91.37%` (`614/672`) | **`191.74`** | **`1073.70`** | `1220.7` | **`7640.9`** | **`0.01256`** | `15.44` | **`0.00268`** | **`559`** |
+
+- **Regime breakdown (`cand16_final_ibl.json`):** `low_re` `100.00%` (`168/168`, `58.76` mean iters), `cruise` `97.62%` (`164/168`, `111.92` mean iters), `compressible` `68.45%` (`115/168`, `557.50` mean iters — `-22.76` mean iters and `-185.20` P95 iters vs `cand15`), `forced_trip` `99.40%` (`167/168`, `38.79` mean iters).
+- **Rejected $C_\tau$ & $M=0.55$ ablations:** Relaxing the positive `fmax_ct` step denominator from `1e-14` to `0.02`, `0.008`, `0.005`, or `0.0005` resolved isolated `NACA 8412 cruise a=-10.0` / `forced_trip a=-8.0` timeouts, but regressed `NACA 8412 low_re a=14.0`, `NACA 9412` post-cliff hysteresis (`0.02`), `Clark-Y compressible a=2.0`, `NACA 7412 compressible a=10.0`, or `Eppler 387 compressible a=4.0`; `fmax_ct` remains at exact `1e-14`. Tightening `uk_frac = 0.75` for `Minf >= 0.40` also did not recover additional `M = 0.55` edge points and was not kept.
+- **Full Automated Test Suite:** `python -m pytest tests/ -v` (`PYTHONUTF8=0`) **`110 passed in 1183.90s`** (`0` failures, `0` skipped), including `tests/test_jacobians.py` (`17/17`, `rel_err < 1e-6`).

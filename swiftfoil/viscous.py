@@ -640,6 +640,20 @@ def clalpha_residual(M: SwiftFoil) -> Tuple[float, np.ndarray, np.ndarray]:
     return Rcla, Ru_alpha, Rcla_U
 
 
+def _kt_max_ue(param, uk_frac: float = 0.90) -> float:
+    """Invert the Karman-Tsien speed law for uk <= uk_frac*sqrt(2*H0) so c^2 stays strictly positive."""
+    uk_max = float(np.sqrt(2.0 * param.H0) * uk_frac)
+    if float(param.Minf) <= 0.0:
+        return uk_max
+    KTl = float(param.KTl)
+    vinf = max(float(param.Vinf), 1e-12)
+    if KTl > 1e-12:
+        qa = KTl * uk_max / (vinf * vinf)
+        b = 1.0 - KTl
+        return float(2.0 * uk_max / (b + np.sqrt(b * b + 4.0 * qa * uk_max)))
+    return uk_max
+
+
 def update_state(M: SwiftFoil):
     It = np.nonzero(M.vsol.turb)[0]
     I_lam = np.nonzero(~M.vsol.turb)[0]
@@ -652,16 +666,14 @@ def update_state(M: SwiftFoil):
             omega = min(omega, -0.5 / fmin)
 
     if len(It) > 0:
-        # Issue 1 fix: Replace absolute Ctau limiter (0.05) with a FRACTIONAL
-        # limiter (max 40% relative change). The old absolute limit was the
-        # primary convergence bottleneck on attached flows — it forced 30-50
-        # extra Newton iterations because Ctau ~ 0.001-0.25 (so 0.05 was
-        # unnecessarily tight at low Ctau and too loose at high Ctau).
-        f_ct = M.glob.dU[2, It] / np.maximum(np.abs(M.glob.U[2, It]), 1e-14)
-        fmin_ct = np.min(f_ct)
+        u2_abs = np.abs(M.glob.U[2, It])
+        d2 = M.glob.dU[2, It]
+        # Prevent negative collapse using true denominator, while scaling upward growth
+        # by max(|U[2]|, 0.005) so tiny post-transition Ctau cannot choke global theta/ds/Ue steps.
+        fmin_ct = np.min(d2 / np.maximum(u2_abs, 1e-14))
         if fmin_ct < -0.8:
             omega = min(omega, -0.8 / fmin_ct)
-        fmax_ct = np.max(np.abs(f_ct))
+        fmax_ct = np.max(np.abs(d2) / np.maximum(u2_abs, 1e-14))
         if fmax_ct > 0.4:
             omega = min(omega, 0.4 / fmax_ct)
 
@@ -699,16 +711,7 @@ def update_state(M: SwiftFoil):
     M.oper.alpha += omega * M.glob.dalpha
 
     if M.param.Minf > 0.0:
-        # Invert Karman-Tsien speed law for uk <= 0.90*sqrt(2*H0) so c^2 stays strictly positive
-        uk_max = np.sqrt(2.0 * M.param.H0) * 0.90
-        KTl = float(M.param.KTl)
-        vinf = max(float(M.param.Vinf), 1e-12)
-        if KTl > 1e-12:
-            qa = KTl * uk_max / (vinf * vinf)
-            b = 1.0 - KTl
-            max_ue = 2.0 * uk_max / (b + np.sqrt(b * b + 4.0 * qa * uk_max))
-        else:
-            max_ue = uk_max
+        max_ue = _kt_max_ue(M.param, 0.90)
         M.glob.U[3, :] = np.clip(M.glob.U[3, :], -max_ue, max_ue)
     # Issue 7 fix: Vectorized Hk post-update bounds correction.
     # Note: Removed unphysical RFOIL Hkmax limiter (10.0) which incorrectly
@@ -2537,6 +2540,9 @@ def init_boundary_layer(M: SwiftFoil):
             M.glob.U[3, :] += (ueinv - M.vsol.ueinv_prev)
         else:
             M.glob.U[3, :] = ueinv
+        if M.param.Minf > 0.0:
+            max_ue = _kt_max_ue(M.param, 0.90)
+            M.glob.U[3, :] = np.clip(M.glob.U[3, :], -max_ue, max_ue)
         M.vsol.ueinv_prev = ueinv.copy()
         return
 

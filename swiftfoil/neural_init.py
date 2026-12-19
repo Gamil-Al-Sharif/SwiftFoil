@@ -10,9 +10,9 @@ MIT License
 Copyright (c) 2022-2026 Gamil Abdullah Al-Sharif & Yahya Abdullah Al-Wazir
 ==============================================================================
 DESCRIPTION:
-    Integrates the trained AeroMoE_Net Pure-NumPy inference engine
-    (``../AeroMoE_Net/AeroMoE_Net_super_engine_np.py``) and updated model weights
-    in ``../AeroMoE_Net/Models/`` directly into the SwiftFoil coupled IBL solver.
+    Integrates the external AeroMoE_Net Pure-NumPy inference engine
+    (installed ``aeromoe-net`` Python package, ``AeroMoE_Net_path.txt``, or
+    sibling ``../AeroMoE_Net/`` checkout) directly into SwiftFoil.
 
     Zero PyTorch dependency — pure NumPy/SciPy forward pass with:
       - Two-stage orthogonal CST(8,8) fitting (weights_lower + weights_upper)
@@ -86,9 +86,7 @@ _CANDIDATE_NEURAL_DIRS = [
     *([Path(_ENV_NEURAL_DIR)] if _ENV_NEURAL_DIR else []),
     *_read_aeromoe_path_file(_PATH_CONFIG_FILE),
     _REPO_ROOT.parent / "AeroMoE_Net",
-    _REPO_ROOT / "AeroMoE_Net",
     Path("../AeroMoE_Net"),
-    Path("AeroMoE_Net"),
 ]
 
 
@@ -159,9 +157,7 @@ def _load_aeromoe_engine(
             *([Path(_ENV_NEURAL_DIR)] if _ENV_NEURAL_DIR else []),
             *_read_aeromoe_path_file(path_file),
             _REPO_ROOT.parent / "AeroMoE_Net",
-            _REPO_ROOT / "AeroMoE_Net",
             Path("../AeroMoE_Net"),
-            Path("AeroMoE_Net"),
         ]
     else:
         dirs_to_scan = [*(_read_aeromoe_path_file(path_file) if path_file is not None else []), *candidate_dirs]
@@ -175,7 +171,7 @@ def _load_aeromoe_engine(
             ok, imp_dir, imp_models, imp_mod, imp_cst, imp_pred = _try_import_installed_aeromoe()
             if ok and imp_dir is not None and imp_models is not None:
                 return imp_dir, imp_models, True, imp_mod, imp_cst, imp_pred
-        fallback_dir = (_REPO_ROOT / "AeroMoE_Net").resolve()
+        fallback_dir = (_REPO_ROOT.parent / "AeroMoE_Net").resolve()
         return fallback_dir, fallback_dir, False, None, None, None
 
     neural_dir = found_dir
