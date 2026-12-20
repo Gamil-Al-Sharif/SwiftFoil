@@ -149,7 +149,7 @@ def test_naca9412_post_cliff_recovery_and_hysteresis(make_foil):
     # Downward coarse jump across negative stall recovers IBL at -8 and -10 while keeping -6 attached
     dn = _run_seq([-5.0, -6.0, -7.0, -8.0, -9.0, -10.0])
     assert dn[-6.0]["solver"] == "IBL" and dn[-6.0]["cd"] < 0.016
-    assert dn[-8.0]["solver"] == "IBL" and abs(dn[-8.0]["cl"] - 0.2055) < 0.005
+    assert dn[-8.0]["solver"] == "IBL" and abs(dn[-8.0]["cl"] - 0.1955) < 0.005
     assert dn[-10.0]["solver"] == "IBL" and abs(dn[-10.0]["cl"] - 0.1406) < 0.005
 
     # Fresh upward sweep from -10 preserves the high-drag separated branch at -6.0 (hysteresis)

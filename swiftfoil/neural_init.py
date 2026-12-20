@@ -420,7 +420,8 @@ def run_neural_inference(
 # PHYSICS-CONSISTENT BOUNDARY LAYER OVERLAY FOR COUPLED NEWTON SOLVER
 # ----------------------------------------------------------------------------
 def _build_surface_interpolators(xn: np.ndarray, res: dict, batch_idx: int):
-    """Build (th_fn, H_fn, ue_fn) callable interpolators once per surface for reuse."""
+    """Build (th_fn, H_fn, ue_fn) callable interpolators clamped to [xn[0], xn[-1]]."""
+    xn_lo, xn_hi = float(xn[0]), float(xn[-1])
     sides = []
     for side in range(2):
         if side == 0:
@@ -428,9 +429,12 @@ def _build_surface_interpolators(xn: np.ndarray, res: dict, batch_idx: int):
         else:
             th_n, H_n, ue_n = res["th_up"][batch_idx], res["H_up"][batch_idx], res["ue_up"][batch_idx]
         try:
-            f_th = PchipInterpolator(xn, th_n, extrapolate=True)
-            f_H = PchipInterpolator(xn, H_n, extrapolate=True)
-            f_ue = PchipInterpolator(xn, ue_n, extrapolate=True)
+            p_th = PchipInterpolator(xn, th_n, extrapolate=False)
+            p_H = PchipInterpolator(xn, H_n, extrapolate=False)
+            p_ue = PchipInterpolator(xn, ue_n, extrapolate=False)
+            f_th = lambda xs, f=p_th, lo=xn_lo, hi=xn_hi: f(np.clip(xs, lo, hi))
+            f_H = lambda xs, f=p_H, lo=xn_lo, hi=xn_hi: f(np.clip(xs, lo, hi))
+            f_ue = lambda xs, f=p_ue, lo=xn_lo, hi=xn_hi: f(np.clip(xs, lo, hi))
         except Exception:
             f_th = lambda xs, y=th_n: np.interp(xs, xn, y)
             f_H = lambda xs, y=H_n: np.interp(xs, xn, y)

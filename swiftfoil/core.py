@@ -522,7 +522,7 @@ class SwiftFoil:
             return False
         from .neural_init import run_neural_inference
 
-        alphas_grid = np.linspace(-20.0, 22.0, 169)
+        alphas_grid = np.linspace(-25.0, 25.0, 201)
         res_grid = run_neural_inference(
             alphas_grid,
             self.oper.Re,
@@ -585,7 +585,8 @@ class SwiftFoil:
             best_alpha = float(alphas_grid[int(np.argmin(np.abs(diff)))])
 
         ok = self._apply_pure_neural_fallback(best_alpha)
-        if not ok or abs(float(self.post.cl) - float(target_cl)) > 0.15:
+        cl_tol = 0.015 if not candidates else 0.15
+        if not ok or abs(float(self.post.cl) - float(target_cl)) > cl_tol:
             self.glob.conv = False
             return False
         return True

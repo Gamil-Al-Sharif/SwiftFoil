@@ -456,9 +456,11 @@ def _get_upw_njit(U1: np.ndarray, U2: np.ndarray, Minf: float, KTl: float, Vinf:
     Hut = 1.0
     if wake:
         C = 1.0
-        C_U2 = np.zeros(4)
+        C_U = np.zeros(8)
     else:
-        # C^inf smooth softplus ramp replacing the hard Hk2 > 2.8 slope kink
+        # C^inf smooth softplus ramp for rising/flat/mildly-falling Hk (shock and
+        # deep-stall stability), smoothly blended down to C_fall = 2.0 only for
+        # steep reattaching laminar separation bubbles (Hk2 - Hk1 << -0.8).
         z = (Hk2 - 2.8) / 0.20
         if z > 30.0:
             emz = np.exp(-z) if z < 700.0 else 0.0
@@ -468,16 +470,30 @@ def _get_upw_njit(U1: np.ndarray, U2: np.ndarray, Minf: float, KTl: float, Vinf:
             ez = np.exp(z)
             sp = np.log1p(ez)
             sig = ez / (1.0 + ez)
-        C = 5.0 + 15.0 * 0.20 * sp
-        C_U2 = (15.0 * sig) * Hk2_U2
-            
+        C_rise = 5.0 + 15.0 * 0.20 * sp
+        C_rise_Hk2 = 15.0 * sig
+        C_fall = 2.0
+        d0_dhk = 0.80
+        w_dhk = 0.20
+        t_dhk = np.tanh((Hk2 - Hk1 + d0_dhk) / w_dhk)
+        s_rise = 0.5 * (1.0 + t_dhk)
+        ds_dHk2 = 0.5 * (1.0 - t_dhk * t_dhk) / w_dhk
+        ds_dHk1 = -ds_dHk2
+        C = C_fall + s_rise * (C_rise - C_fall)
+        C_Hk1 = ds_dHk1 * (C_rise - C_fall)
+        C_Hk2 = ds_dHk2 * (C_rise - C_fall) + s_rise * C_rise_Hk2
+        C_U = np.empty(8)
+        for i in range(4):
+            C_U[i] = C_Hk1 * Hk1_U1[i]
+            C_U[4 + i] = C_Hk2 * Hk2_U2[i]
+
     Huc = C * Hut / Hk2**2
-    
-    Huc_U = np.array([0.0, 0.0, 0.0, 0.0, 
-                     (C_U2[0] * Hk2 - 2.0 * C * Hk2_U2[0]) * Hut / Hk2**3,
-                     (C_U2[1] * Hk2 - 2.0 * C * Hk2_U2[1]) * Hut / Hk2**3,
-                     (C_U2[2] * Hk2 - 2.0 * C * Hk2_U2[2]) * Hut / Hk2**3,
-                     (C_U2[3] * Hk2 - 2.0 * C * Hk2_U2[3]) * Hut / Hk2**3])
+    inv_Hk2_2 = Hut / Hk2**2
+    Huc_Hk2 = -2.0 * C * Hut / Hk2**3
+    Huc_U = np.empty(8)
+    for i in range(4):
+        Huc_U[i] = C_U[i] * inv_Hk2_2
+        Huc_U[4 + i] = C_U[4 + i] * inv_Hk2_2 + Huc_Hk2 * Hk2_U2[i]
                      
     aa = (Hk2 - 1.0) / (Hk1 - 1.0)
     sga = np.sign(aa)

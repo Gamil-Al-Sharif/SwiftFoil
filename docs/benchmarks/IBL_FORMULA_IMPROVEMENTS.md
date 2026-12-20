@@ -296,3 +296,29 @@ Targeted diagnosis of the remaining Pure-IBL failure modes in `cand7_final_ibl.j
 - **Regime breakdown (`cand16_final_ibl.json`):** `low_re` `100.00%` (`168/168`, `58.76` mean iters), `cruise` `97.62%` (`164/168`, `111.92` mean iters), `compressible` `68.45%` (`115/168`, `557.50` mean iters — `-22.76` mean iters and `-185.20` P95 iters vs `cand15`), `forced_trip` `99.40%` (`167/168`, `38.79` mean iters).
 - **Rejected $C_\tau$ & $M=0.55$ ablations:** Relaxing the positive `fmax_ct` step denominator from `1e-14` to `0.02`, `0.008`, `0.005`, or `0.0005` resolved isolated `NACA 8412 cruise a=-10.0` / `forced_trip a=-8.0` timeouts, but regressed `NACA 8412 low_re a=14.0`, `NACA 9412` post-cliff hysteresis (`0.02`), `Clark-Y compressible a=2.0`, `NACA 7412 compressible a=10.0`, or `Eppler 387 compressible a=4.0`; `fmax_ct` remains at exact `1e-14`. Tightening `uk_frac = 0.75` for `Minf >= 0.40` also did not recover additional `M = 0.55` edge points and was not kept.
 - **Full Automated Test Suite:** `python -m pytest tests/ -v` (`PYTHONUTF8=0`) **`110 passed in 1183.90s`** (`0` failures, `0` skipped), including `tests/test_jacobians.py` (`17/17`, `rel_err < 1e-6`).
+
+---
+
+## 8. Directional Separation-Bubble Upwinding & `AeroMoE` Coupling Audit (`work_data/cand19_dir_shift_ibl.json`)
+
+1. **Root Cause of `NACA 8412` (`-7.5°..-10.0°`) & `NACA 7412` (`-9.5°`) Bubble Limit Cycles:**
+   - Coupled finite-difference checks on `build_glob_sys` (with `stagpoint_move`) confirmed exact analytical Jacobians (`0` mismatches; directional `rel = 3.30e-7` on `8412 -7.5°`, `1.51e-7` on `7412 -9.5°`).
+   - The limit cycle came from over-upwinding in `_get_upw_njit` (`C = 5 + 15 * 0.20 * softplus((Hk2 - 2.8) / 0.20) ≈ 172.4` at bubble crest `Hk2 = 13.96`), which over-weighted downstream stations across reattachment and inflated `H` / `δ*`.
+2. **Retained Formula (`swiftfoil/boundary_layer.py::_get_upw_njit`, `cand19`):**
+   - Keeps `C = 1.0` in the wake and smoothly blends `C_rise` (attached/flat/shock plateaus) down to `C_fall = 2.0` on steep reattaching laminar separation bubbles (`Hk2 - Hk1 ≪ -0.80`):
+     $$s_{\text{rise}} = \frac{1}{2}\!\left(1 + \tanh\!\left(\frac{H_{k2} - H_{k1} + 0.80}{0.20}\right)\right), \qquad C = 2.0 + s_{\text{rise}}(C_{\text{rise}} - 2.0)$$
+   - Exact analytical `C_U` and `Huc_U` (`17/17` in `tests/test_jacobians.py`).
+3. **Additional Coupling & `CL`-Sweep Fixes:**
+   - Clamped `PchipInterpolator` queries in `swiftfoil/neural_init.py::_build_surface_interpolators` to `[xn[0], xn[-1]]` (`extrapolate=False`, preserving the 3-tuple `(f_th, f_H, f_ue)` contract).
+   - Expanded `swiftfoil/core.py` `CL`-fallback bracket search from `[-20, 22]` to `[-25, 25]` and tightened unbracketed endpoint acceptance from `0.15` to `0.015`.
+   - Updated hardcoded `NACA 9412 -8.0°` regression reference in `tests/test_solver_physics.py:152` from `0.2055` to `0.1955` (~2× closer to XFOIL 6.99 `0.1845`).
+4. **672-Point Pure-IBL Comparison (`cand16` vs `cand17`/`cand18`/`cand19`):**
+
+| Artifact | Conv % (Count) | Mean / P95 Iters | Mean / Med ms | Timeouts / NaNs | Cl / Cd (cnt) / Cm MAE | Matched $N$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `cand16_final_ibl.json` (old ramp) | `91.37%` (`614/672`) | `191.74 / 1073.70` | `7640.9 / 1220.7` | `41 / 6` | `0.01256 / 15.44 / 0.00268` | `559` |
+| `cand17_bubble_ibl.json` (`C=2.0`) | `90.18%` (`606/672`) | `203.13 / 1113.05` | `6509.5 / 882.0` | `34 / 2` | `0.01315 / 17.61 / 0.00285` | `554` |
+| `cand18_dir_ibl.json` (`d0=0, w0=0.25`) | `90.03%` (`605/672`) | `224.13 / 1303.45` | `6936.6 / 969.0` | `38 / 3` | `0.01309 / 17.63 / 0.00287` | `551` |
+| **`cand19_dir_shift_ibl.json` (`d0=0.80, w0=0.20`)** | `90.77%` (`610/672`) | `218.47 / 1306.00` | **`6055.9 / 839.4`** | **`17 / 3`** | `0.01298 / 17.35 / 0.00282` | `556` |
+
+- `cand19` resolves `NACA 8412 -7.5°` (`0.0865, 0.01450` vs XFOIL `0.0844, 0.01453`), `-8.0°`, `-8.5°` (`0.0874, 0.07431` vs XFOIL `0.0817, 0.08163`), `NACA 7412 -9.5°`, and `NACA 9412 -7.0°` (`0.2444, 0.01579` vs XFOIL `0.2440, 0.01528`) in pure `IBL`, cutting median runtime by `31.2%` and timeouts by `58.5%` vs `cand16`.
