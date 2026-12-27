@@ -245,7 +245,7 @@ def test_cli_no_smart_no_amn_and_full_amn_modes():
 
 
 def test_cli_extended_solver_and_sweep_controls(tmp_path):
-    """Verify --no-amn-fallback, --amn-tier/--amn-variant, --sweep-order, --no-pass2, Newton overrides, --summary, and --json-polar."""
+    """Verify --no-amn-fallback, --amn-tier, --sweep-order, --no-pass2, Newton overrides, --summary, and --json-polar."""
     from swiftfoil.core import SwiftFoil
 
     # Python Oper API parity: allow_amn_fallback=False blocks pure AeroMoE fallback
@@ -264,8 +264,8 @@ def test_cli_extended_solver_and_sweep_controls(tmp_path):
     assert p_no_fb.returncode != 0
     assert "AeroMoE" not in p_no_fb.stdout
 
-    # --amn-tier and --amn-variant with --full-amn
-    p_tier = _run_cli("-n", "2412", "-a", "3.0", "-r", "1e6", "--full-amn", "--amn-tier", "128", "--amn-variant", "best")
+    # --amn-tier with --full-amn
+    p_tier = _run_cli("-n", "2412", "-a", "3.0", "-r", "1e6", "--full-amn", "--amn-tier", "128")
     assert "Solver:       AeroMoE" in p_tier.stdout
 
     # --sweep-order sequential, --no-pass2, --summary, --json-polar

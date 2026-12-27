@@ -78,7 +78,6 @@ Expanded on demand inside Execution Configuration:
 | :--- | :--- | :--- | :--- |
 | **Solver Strategy** | `Auto Hybrid (IBL + AeroMoE)`, `No AMN Fallback (IBL + IBL+NN)`, `Strict Pure IBL (No AeroMoE)`, `Full AeroMoE Surrogate (Fast)` | `Auto Hybrid (IBL + AeroMoE)` | *(default)*, `--no-amn-fallback`, `--no-amn`, `--full-amn` |
 | **AMN Tier** | `512`, `256`, `128`, `ensemble` | `512` | `--amn-tier` |
-| **AMN Variant** | `swa`, `npz`, `best` | `swa` | `--amn-variant` |
 | **Smart Stepping & Continuation** | checkbox | `True` | omit / `--no-smart` |
 | **Max Newton Iter** | `1`–`500` | `150` | `--iter` |
 | **Relax (`0=Default 0.7`)** | `0.0`–`2.0` (`0.0` keeps core default `0.7`) | `0.0` | `--relax` |

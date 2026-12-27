@@ -18,7 +18,7 @@ DESCRIPTION:
       - Two-stage orthogonal CST(8,8) fitting (weights_lower + weights_upper)
       - Three-regime camber-canonical symmetry involution
       - Supports tiers: '128', '256', '512', 'ensemble' (default: '512')
-      - Supports variants: 'swa' (default, Nov-21 SWA weights) or 'npz'
+      - Loads export_AeroMoE_Net_master_{128,256,512}.npz + AeroMoE_Net_unified_scalers.npz
 
     INTEGRATION MODES:
     1. INITIALIZER FALLBACK (Phase 2): Uses neural displacement thickness
@@ -239,16 +239,13 @@ __all__ = [
     "apply_neural_overlay",
     "set_model_tier",
     "get_model_tier",
-    "set_model_variant",
-    "get_model_variant",
 ]
 
 # ----------------------------------------------------------------------------
 # MODULE-LEVEL PREDICTOR CACHE
 # ----------------------------------------------------------------------------
 _MODEL_TIER: str = "512"
-_MODEL_VARIANT: str = "swa"
-_PREDICTOR_CACHE: Dict[Tuple[str, str], object] = {}
+_PREDICTOR_CACHE: Dict[str, object] = {}
 _LAST_DNA_CACHE: Optional[Tuple[np.ndarray, np.ndarray, dict]] = None
 
 
@@ -267,29 +264,15 @@ def get_model_tier() -> str:
     return _MODEL_TIER
 
 
-def set_model_variant(variant: str):
-    """Select active checkpoint variant: 'swa' (default) or 'npz'/'best'."""
-    global _MODEL_VARIANT
-    v = str(variant).strip().lower()
-    assert v in ("swa", "npz", "best"), f"Invalid variant '{variant}'. Must be 'swa', 'npz', or 'best'."
-    _MODEL_VARIANT = v
-
-
-def get_model_variant() -> str:
-    """Return currently selected model variant."""
-    return _MODEL_VARIANT
-
-
 def _get_predictor():
     """Return cached AeroMoE_NetSuperPredictorNP loaded from AeroMoE_Net/Models."""
     if not _AEROMOE_AVAILABLE or AeroMoE_NetSuperPredictorNP is None:
         return None
-    key = (_MODEL_TIER, _MODEL_VARIANT)
+    key = _MODEL_TIER
     if key not in _PREDICTOR_CACHE:
         model_arg = _MODEL_TIER if _MODEL_TIER == "ensemble" else int(_MODEL_TIER)
         _PREDICTOR_CACHE[key] = AeroMoE_NetSuperPredictorNP(
             model_type=model_arg,
-            variant=_MODEL_VARIANT,
             models_dir=str(MODELS_DIR),
         )
     return _PREDICTOR_CACHE[key]

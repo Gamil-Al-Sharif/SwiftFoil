@@ -27,7 +27,7 @@ DESCRIPTION:
     - Forced Transition (e^N method, Tu/ks Mack sync) and boundary layer tripping
     - Adaptive Mesh Refinement based on curvature and pressure gradients
     - Physics-Guided Continuation, Center-Outward Sweeps, & AeroMoE_Net Hybrid Controls
-    (--no-smart, --no-amn, --no-amn-fallback, --full-amn, --amn-tier, --amn-variant)
+    (--no-smart, --no-amn, --no-amn-fallback, --full-amn, --amn-tier)
     - Newton Solver Overrides (--relax, --rtol, --no-gmres, --solver-verb)
     - Flap kinematics and hinge moment extraction
     - Full data export (CSV/JSON/Polars/Summary) and Matplotlib visualization
@@ -258,14 +258,10 @@ def _print_sweep_summary(results: List[dict], total_points: int, elapsed_s: floa
 def _configure_foil_controls(foil: "SwiftFoil", args: Any) -> None:
     """Apply AMN model selection and Newton/continuation control overrides to a SwiftFoil instance."""
     amn_tier = getattr(args, "amn_tier", None)
-    amn_variant = getattr(args, "amn_variant", None)
-    if amn_tier is not None or amn_variant is not None:
-        from .neural_init import set_model_tier, set_model_variant
+    if amn_tier is not None:
+        from .neural_init import set_model_tier
 
-        if amn_tier is not None:
-            set_model_tier(str(amn_tier))
-        if amn_variant is not None:
-            set_model_variant(str(amn_variant))
+        set_model_tier(str(amn_tier))
 
     foil.oper.allow_amn = not bool(getattr(args, "no_amn", False))
     foil.oper.allow_amn_fallback = not bool(getattr(args, "no_amn_fallback", False))
@@ -318,8 +314,8 @@ PROFESSIONAL USAGE EXAMPLES:
   5. Strict Pure IBL Without Neural Assistance or Smart Continuation:
      %(prog)s -n 2412 -a 8 -r 1e6 --no-amn --no-smart --relax 0.7 --rtol 1e-5
 
-  6. High-Speed Pure AeroMoE_Net Sweep (Select Tier & Checkpoint Variant):
-     %(prog)s -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --amn-variant best --summary
+  6. High-Speed Pure AeroMoE_Net Sweep (Select Model Tier):
+     %(prog)s -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --summary
 
   7. Multi-Dimensional Grid Sweep (Mach x Reynolds x Target Cl):
      %(prog)s -n 2412 --mseq 0.0 0.4 0.2 --rseq 1e6 3e6 2e6 --cseq 0.0 1.0 0.5 --cores 4
@@ -537,13 +533,6 @@ PROFESSIONAL USAGE EXAMPLES:
         choices=["128", "256", "512", "ensemble"],
         default=None,
         help="Select AeroMoE_Net model capacity tier (default: 512).",
-    )
-    solver_group.add_argument(
-        "--amn-variant",
-        type=str,
-        choices=["swa", "npz", "best"],
-        default=None,
-        help="Select AeroMoE_Net checkpoint variant (default: swa).",
     )
     solver_group.add_argument(
         "--sweep-order",

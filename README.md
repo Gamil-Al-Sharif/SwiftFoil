@@ -55,7 +55,7 @@
 | **Geometry & Mesh Tools** | NACA 4/5-digit generator, 8-weight Kulfan CST parameterization, Selig/Lednicer/MSES `.dat` parser with auto-healing, trailing-edge flaps (`--flap`), curvature/Cp adaptive refinement (`--adapt`), and **2,240 `.dat` airfoils** (2,242 files incl. 2 PDFs) in `Airfoils/`. |
 | **Smart Continuation & Sweeps** | Automated `--aseq`, `--cseq`, `--rseq`, and `--mseq` sweeps (combinable into multi-D grids), center-outward ordering, Pass-2 neighbor warm-start, closed-form envelope & Stratford separation early-warning (`stratford.py`), and `--cores` multiprocessing. |
 | **Coupled Adjoint Sensitivities** | Exact Schur-complement discrete adjoint (`swiftfoil/adjoint.py`) computing $d(C_l, C_d, C_m, L/D)/d(\alpha, \text{Re}, M, \text{CST}, n_i)$ in a single solve. |
-| **Optional AeroMoE\_Net Hybrid** | Pure-NumPy neural BL initialization (`IBL+NN`) and intractable-regime fallback (`AeroMoE`), with granular controls (`--no-amn`, `--no-amn-fallback`, `--full-amn`, `--amn-tier`, `--amn-variant`). |
+| **Optional AeroMoE\_Net Hybrid** | Pure-NumPy neural BL initialization (`IBL+NN`) and intractable-regime fallback (`AeroMoE`), with granular controls (`--no-amn`, `--no-amn-fallback`, `--full-amn`, `--amn-tier`) using the three export checkpoints (`export_AeroMoE_Net_master_{128,256,512}.npz`) plus `AeroMoE_Net_unified_scalers.npz`. |
 | **Interactive Web App & Exports** | Streamlit + Plotly dashboard (`app.py` / `swiftfoil --gui`) with 3D wing view, PROFOIL-style diagnostics, Biot–Savart flow probe, and CSV/JSON polar & nodal exports. |
 
 ---
@@ -190,7 +190,7 @@ swiftfoil --cst 0.18 0.22 0.18 0.12 -0.18 -0.22 -0.18 -0.12 -a 4 -r 1e6 --sensit
 # 8. Solver & AeroMoE_Net mode controls
 swiftfoil -n 2412 -a 8 -r 1e6 --no-amn --no-smart --relax 0.7 --rtol 1e-5
 swiftfoil -n 8412 --aseq -16 18 1 -r 3e6 --no-amn-fallback --rearrange --summary
-swiftfoil -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --amn-variant best --summary
+swiftfoil -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --summary
 ```
 
 See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) for the complete flag reference (`--sweep-order`, `--no-pass2`, `--no-gmres`, `--solver-verb`, `--vel`, `-o/--output`, `-e/--export`, etc.).

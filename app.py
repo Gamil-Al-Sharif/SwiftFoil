@@ -18,7 +18,7 @@ DESCRIPTION:
     - Viscous & Inviscid Solvers with e^N + Environmental Tu/ks Transition Sync
     - Automated Parametric Sweeps (Alpha, Cl, Mach, Reynolds) with BL Continuation
     - Unified Solver & AeroMoE_Net Controls (Auto Hybrid, No-Fallback, Pure IBL, Full AeroMoE,
-    Model Tier/Variant selection, Smart Stepping, and Newton Tuning)
+    Model Tier selection, Smart Stepping, and Newton Tuning)
     - Cl = 0.0 Stabilization & Transparent Solver Attribution (IBL / IBL+NN / AeroMoE)
     - Interactive Plotly Charts (Pressure, Boundary Layer, Drag Polars, 3D Wing)
     - PROFOIL-style Geometric Diagnostics, Biot-Savart Flow Probe, & Built-in Help Guide
@@ -104,7 +104,7 @@ RTOL_PRESETS = {
 
 
 def _apply_solver_controls(M: SwiftFoil, params: Dict[str, Any]) -> None:
-    """Apply AeroMoE strategy, tier/variant selection, and Newton solver overrides."""
+    """Apply AeroMoE strategy, tier selection, and Newton solver overrides."""
     strategy = str(params.get("solver_strategy", SOLVER_STRATEGIES[0]))
     if strategy == "Strict Pure IBL (No AeroMoE)":
         M.oper.allow_amn = False
@@ -125,15 +125,11 @@ def _apply_solver_controls(M: SwiftFoil, params: Dict[str, Any]) -> None:
 
     if M.oper.allow_amn:
         tier = params.get("amn_tier")
-        variant = params.get("amn_variant")
-        if tier is not None or variant is not None:
+        if tier is not None:
             try:
-                from swiftfoil.neural_init import set_model_tier, set_model_variant
+                from swiftfoil.neural_init import set_model_tier
 
-                if tier is not None:
-                    set_model_tier(str(tier))
-                if variant is not None:
-                    set_model_variant(str(variant))
+                set_model_tier(str(tier))
             except Exception:
                 pass
 
@@ -1233,7 +1229,6 @@ CONFIG_WIDGET_KEYS = (
     "enable_normal_sensitivities",
     "solver_strategy",
     "amn_tier",
-    "amn_variant",
     "smart_step",
     "max_iter",
     "timeout",
@@ -1261,7 +1256,6 @@ _STR_CONFIG_KEYS = {
     "re_mode",
     "solver_strategy",
     "amn_tier",
-    "amn_variant",
     "rtol_preset",
 }
 
@@ -1272,7 +1266,6 @@ _VALID_CHOICES = {
     "re_mode": ("Single Point (Reynolds)", "Reynolds Sweep"),
     "solver_strategy": SOLVER_STRATEGIES,
     "amn_tier": ("512", "256", "128", "ensemble"),
-    "amn_variant": ("swa", "npz", "best"),
     "rtol_preset": tuple(RTOL_PRESETS.keys()),
 }
 
@@ -1430,7 +1423,6 @@ def _init_session_defaults() -> None:
         "enable_normal_sensitivities": False,
         "solver_strategy": SOLVER_STRATEGIES[0],
         "amn_tier": "512",
-        "amn_variant": "swa",
         "smart_step": True,
         "max_iter": 150,
         "timeout": 180.0,
@@ -1531,8 +1523,7 @@ SwiftFoil selects between exact coupled boundary-layer physics (`IBL`), neural b
 | **Fast Surrogate** | `Full AeroMoE Surrogate` / `--full-amn` | Evaluates viscous forces directly via `AeroMoE_Net` without running the coupled Newton solver. |
 
 ### AeroMoE Model & Newton Tuning
-- **Capacity Tier (`--amn-tier`)**: `512` (default, highest single-model accuracy), `256`, `128` (fastest), or `ensemble`.
-- **Checkpoint Variant (`--amn-variant`)**: `swa` (default stochastic weight averaging), `npz`, or `best`.
+- **Capacity Tier (`--amn-tier`)**: `512` (default, highest single-model accuracy), `256`, `128` (fastest), or `ensemble` — loads `export_AeroMoE_Net_master_{128,256,512}.npz` plus `AeroMoE_Net_unified_scalers.npz`.
 - **Smart Stepping (`--no-smart` disables)**: Uses closed-form aerodynamic envelope estimators (`alpha_0`, `dCl/dalpha`, `alpha_stall`) and `C^∞`-smoothed separation/slip-velocity kernels for reliable post-stall convergence.
 - **Newton Under-Relaxation (`--relax`)**: Leave at `0.0 (Default 0.7)` for core/adaptive relaxation (`0.7` base, adaptive `0.30..0.95` based on `max(Hk)` and residual ratio), or fix a value in `(0, 2]`.
 - **Shared Core/CLI Defaults**: `NACA 0012`, `160` panels, `alpha = 0.0°`, `Re = 1.0e5` (viscous), `Mach = 0.0`, `Ncrit = 9.0`, `Xtr = 1.0 / 1.0`, `max_iter = 150`, `timeout = 180 s`, `rtol = 1e-10`, GMRES fallback `On`.
@@ -1577,7 +1568,7 @@ python -m swiftfoil -n 8412 --aseq -16 18 1 -r 3e6 --no-amn-fallback --rearrange
 python -m swiftfoil -n 0012 -a 6 -r 1e6 --no-amn --no-smart --relax 0.7 --rtol 1e-5
 
 # Fast pure AeroMoE sweep with tier 128
-python -m swiftfoil -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --amn-variant best --summary
+python -m swiftfoil -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --summary
 
 # Single point with Coupled Adjoint flow + CST shape sensitivities + JSON export
 python -m swiftfoil --cst 0.18 0.22 0.16 0.14 -0.18 -0.12 -0.10 -0.05 -a 4 -r 1e6 --sensitivities -e adj.json
@@ -1764,9 +1755,7 @@ def render_app() -> None:
                         key="solver_strategy",
                         help="Control coupled IBL vs. AeroMoE_Net initialization/fallback behavior (mirrors --no-amn-fallback, --no-amn, --full-amn).",
                     )
-                    n1, n2 = st.columns(2)
-                    amn_tier = n1.selectbox("AMN Tier", ["512", "256", "128", "ensemble"], key="amn_tier", help="AeroMoE_Net network capacity tier (default 512).")
-                    amn_variant = n2.selectbox("AMN Variant", ["swa", "npz", "best"], key="amn_variant", help="Checkpoint variant (default swa).")
+                    amn_tier = st.selectbox("AMN Tier", ["512", "256", "128", "ensemble"], key="amn_tier", help="AeroMoE_Net network capacity tier (default 512).")
                     smart_step = st.checkbox("Smart Stepping & Continuation", key="smart_step", help="Uncheck to disable smart continuation/envelope stepping (equivalent to --no-smart).")
                     n3, n4 = st.columns(2)
                     max_iter = n3.number_input("Max Newton Iter", 1, 500, step=10, key="max_iter")
@@ -1826,7 +1815,6 @@ def render_app() -> None:
             "use_gmres": use_gmres,
             "solver_strategy": solver_strategy,
             "amn_tier": amn_tier,
-            "amn_variant": amn_variant,
             "smart_step": smart_step,
             "continuation": do_continuation,
             "enable_sensitivities": enable_sensitivities,

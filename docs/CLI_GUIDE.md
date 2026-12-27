@@ -94,8 +94,7 @@ if ks > 0.0:
 | `--no-amn` | flag | `False` | Disable `AeroMoE_Net` completely (no `IBL+NN` initialization and no `AeroMoE` surrogate fallback). Cannot combine with `--full-amn`. |
 | `--no-amn-fallback` | flag | `False` | Allow `AeroMoE_Net` BL initialization (`IBL+NN`) but **forbid** pure `AeroMoE` surrogate fallback. Cannot combine with `--full-amn`. |
 | `--full-amn` | flag | `False` | Evaluate all viscous points directly via `AeroMoE_Net` surrogate (requires `AeroMoE_Net` to be installed). |
-| `--amn-tier` | `128 \| 256 \| 512 \| ensemble` | `None` (module default: `512`) | Select `AeroMoE_Net` capacity tier. |
-| `--amn-variant` | `swa \| npz \| best` | `None` (module default: `swa`) | Select `AeroMoE_Net` checkpoint variant. |
+| `--amn-tier` | `128 \| 256 \| 512 \| ensemble` | `None` (module default: `512`) | Select `AeroMoE_Net` capacity tier (`export_AeroMoE_Net_master_{128,256,512}.npz` + `AeroMoE_Net_unified_scalers.npz`). |
 | `--sweep-order` | `auto \| sequential \| center-outward` | `auto` | Sweep ordering strategy: `auto` uses center-outward for `alpha`/`cl` sweeps with `>= 3` points (unless `--no-smart` or `--full-amn`). |
 | `--no-pass2` | flag | `False` | Disable Pass-2 neighbor warm-start recovery on single-axis sweeps. |
 | `--relax` | `FLOAT` (`(0.0, 2.0]`) | `None` (core default: `0.7`) | Override Newton under-relaxation factor. |
@@ -197,8 +196,8 @@ swiftfoil -n 8412 --aseq -16 18 1 -r 3e6 --no-amn-fallback --rearrange --summary
 # Strict pure IBL with no neural network and no smart continuation
 swiftfoil -n 2412 -a 8 -r 1e6 --no-amn --no-smart --relax 0.7 --rtol 1e-5
 
-# High-speed pure AeroMoE_Net sweep selecting tier 128 and 'best' checkpoint
-swiftfoil -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --amn-variant best --summary
+# High-speed pure AeroMoE_Net sweep selecting tier 128
+swiftfoil -n 4412 --aseq -8 16 0.5 -r 2e6 --full-amn --amn-tier 128 --summary
 
 # Sequential sweep without Pass-2 recovery
 swiftfoil -n 0012 --aseq -6 10 2 -r 1e6 --sweep-order sequential --no-pass2

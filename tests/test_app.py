@@ -312,7 +312,6 @@ def test_project_config_roundtrip_types():
         "re_val": 2.0e6,
         "solver_strategy": "No AMN Fallback (IBL + IBL+NN)",
         "amn_tier": "256",
-        "amn_variant": "best",
         "smart_step": False,
         "max_iter": 120,
         "timeout": 90.0,
@@ -335,7 +334,7 @@ def test_project_config_roundtrip_types():
     assert restored["adapt_cycles"] == 1 and isinstance(restored["adapt_cycles"], int)
     assert restored["max_iter"] == 180 and isinstance(restored["max_iter"], int)
     assert restored["solver_strategy"] == "No AMN Fallback (IBL + IBL+NN)"
-    assert restored["amn_tier"] == "256" and restored["amn_variant"] == "best"
+    assert restored["amn_tier"] == "256"
     assert restored["smart_step"] is False and restored["use_gmres"] is False
     assert restored["timeout"] == pytest.approx(90.0)
     assert restored["enable_sensitivities"] is True
@@ -476,7 +475,7 @@ def test_streamlit_apptest_cst_flap_inviscid_validation_and_aeromoe():
 def test_solver_strategy_modes_newton_controls_and_help_view():
     """Verify Strict Pure IBL, No AMN Fallback, Full AeroMoE, Newton overrides, and Help & Documentation view."""
     from streamlit.testing.v1 import AppTest
-    from swiftfoil.neural_init import set_model_tier, set_model_variant
+    from swiftfoil.neural_init import set_model_tier
 
     base = {
         "naca": "8412",
@@ -507,7 +506,7 @@ def test_solver_strategy_modes_newton_controls_and_help_view():
     assert res_iblnn.glob.conv and res_iblnn.post.solver_source == "IBL+NN"
 
     try:
-        # Full AeroMoE Surrogate single point + multi-dim sweep with tier/variant and Newton param overrides
+        # Full AeroMoE Surrogate single point + multi-dim sweep with tier and Newton param overrides
         res_full = app.run_single_analysis(
             {
                 **base,
@@ -515,7 +514,6 @@ def test_solver_strategy_modes_newton_controls_and_help_view():
                 "target": 4.0,
                 "solver_strategy": "Full AeroMoE Surrogate (Fast)",
                 "amn_tier": "128",
-                "amn_variant": "best",
                 "max_iter": 90,
                 "newton_relax": 0.75,
                 "rtol_preset": "1e-5 (Tight)",
@@ -538,7 +536,6 @@ def test_solver_strategy_modes_newton_controls_and_help_view():
                 "xtr_lower": 1.0,
                 "solver_strategy": "Full AeroMoE Surrogate (Fast)",
                 "amn_tier": "128",
-                "amn_variant": "best",
                 "alpha_mode": "Alpha Sweep",
                 "alpha_val": 0.0,
                 "alpha_start": 0.0,
@@ -560,7 +557,6 @@ def test_solver_strategy_modes_newton_controls_and_help_view():
         assert set(df_full["Solver"]) == {"AeroMoE"}
     finally:
         set_model_tier("512")
-        set_model_variant("swa")
 
     # Verify Help & Documentation view renders cleanly in Streamlit AppTest
     at = AppTest.from_file(str(REPO_ROOT / "app.py"), default_timeout=180)

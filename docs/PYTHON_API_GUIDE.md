@@ -170,7 +170,6 @@ from swiftfoil import neural_init as ni
 print("AeroMoE available:", ni.is_aeromoe_available())
 if ni.is_aeromoe_available():
     ni.set_model_tier("512")      # '128', '256', '512', or 'ensemble'
-    ni.set_model_variant("swa")   # 'swa', 'npz', or 'best'
 
 foil = SwiftFoil(naca="8412", npanel=160)
 # Strict Pure IBL (disable AeroMoE completely):
@@ -184,7 +183,7 @@ foil.solve(smart_step=True)
 ```
 
 > [!NOTE]
-> `set_model_tier()` and `set_model_variant()` control the module-level predictor cache in `swiftfoil/neural_init.py`. Check `ni.is_neural_domain(Re, Mach)` to confirm whether `(Re, Mach)` falls in `[8e3, 3.5e7] x [0.0, 0.80]`.
+> `set_model_tier()` controls the module-level predictor cache in `swiftfoil/neural_init.py`, loading `export_AeroMoE_Net_master_{128,256,512}.npz` plus `AeroMoE_Net_unified_scalers.npz`. Check `ni.is_neural_domain(Re, Mach)` to confirm whether `(Re, Mach)` falls in `[8e3, 3.5e7] x [0.0, 0.80]`.
 
 ### Coupled Discrete Adjoint Sensitivities
 
