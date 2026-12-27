@@ -569,6 +569,12 @@ def _compute_viscous_ue_and_stag(M, interp_sides, Nsys: int) -> np.ndarray:
         if np.any(bad_wake):
             ue_bal[iw[bad_wake]] = np.maximum(ue_nn[iw[bad_wake]], 0.5 * vinf_act)
 
+    if M.param.Minf > 0.0:
+        from .viscous import _kt_max_ue
+
+        max_ue = _kt_max_ue(M.param, 0.90)
+        ue_bal = np.clip(ue_bal, -max_ue, max_ue)
+
     return ue_bal
 
 

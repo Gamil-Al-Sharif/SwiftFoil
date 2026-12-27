@@ -328,3 +328,16 @@ Targeted diagnosis of the remaining Pure-IBL failure modes in `cand7_final_ibl.j
   - `cand21` (`d0=2.50, w0=0.40`): `606/672 (90.18%)`, `low_re` `165/168`, `cruise` `165/168`, `compressible` `109/168` (`4412fl` `10/14`, `s1223` `41/56`), `mean/med = 5801.7 / 723.8 ms`, `timeouts = 14`, `NaN = 2`, `Cd MAE = 16.97 cnt`.
   - `cand22` (`d0=1.60, w0=0.30`): `609/672 (90.62%)`, `low_re` `166/168`, `cruise` `165/168`, `compressible` `111/168`, `mean/med = 6613.7 / 850.3 ms`, `timeouts = 28`, `NaN = 4`, `Cd MAE = 17.18 cnt`.
   - **Cache note:** `swiftfoil/viscous.py`'s `@njit(cache=True)` functions inline `_get_upw_njit`, so clearing `swiftfoil/__pycache__/*.nbc` and `*.nbi` is required whenever `boundary_layer.py` is edited in isolation.
+
+---
+
+## 9. `neural_init.py` 64→N Coupling Ablation & Karman–Tsien Overlay Guard
+
+Controlled 16-, 20-, and 30-case `apply_neural_overlay` → `solve_coupled` ablations (`Re=1e6 M=0.0` + `Re=6e6 M=0.55` incl. `e387`, `rg15`, `sd7037`, `naca4412_flap`):
+- **Kept (`swiftfoil/neural_init.py::_compute_viscous_ue_and_stag`):** Added exact `_kt_max_ue(M.param, 0.90)` clipping on `ue_bal` when `M.param.Minf > 0.0` (matching `viscous.py::init_boundary_layer` and `core.py::_run_continuation_loop`; bit-identical for `Minf == 0.0`).
+  - 30-case matrix: **`14/30 → 15/30`** (`+1`, zero regressions; flipped `NACA 2412 a=10° M=0.55` `FAIL → OK`), median initial residual **`2.211 → 1.705` (`-22.9%`)**, elapsed `18.06s → 17.89s`.
+- **Tested and rejected (strictly worse on convergence):**
+  - Tighter `KT_0.80` cap: `13/30` (regressed `sd7037 a=8° M=0.55`).
+  - Momentum-conserving wake decay (`th_te + (ds_te - th_te) / (1 + k * dxi)`, `k=2,4,6`, and `exp(-2*dxi)`): `8..10/20` and `13/30` (regressed `4412`, `0021`, `rg15`).
+  - Transpiration alternatives (`U2_picard`, `U2_nn_ue_fb`, `U2_relax_mat`, `ridge_0.5+KT`): `8..9/20` (unclipped `ue_nn` blew up `M=0.55`; ridge hurt `4412(8)` and `0021(8)`).
+  - Unconditional `xtr_nn` transition seed (`U3_xtr_seed`): `7/16` (regressed attached `8412(0)`, `7410(0)`, `0012(8,M=0.55)`, `4412(8,M=0.55)`).
