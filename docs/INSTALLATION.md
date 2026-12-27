@@ -74,7 +74,7 @@ pip install -e ".[app,dev,amn]"
 2. **Pure surrogate fallback (`AeroMoE`)** — fast evaluations inside the trained domain `8e3 <= Re <= 3.5e7`, `0.0 <= Mach <= 0.80` when physics Newton is exhausted or when `--full-amn` is requested.
 
 > [!NOTE]
-> Without `AeroMoE_Net`, SwiftFoil still runs its full coupled panel + IBL physics solver (achieving `91.37%` convergence on the 672-point pure-IBL stress matrix). Pass `--no-amn` to silence discovery notices in standalone pure-IBL workflows.
+> Without `AeroMoE_Net`, SwiftFoil still runs its full coupled panel + IBL physics solver (`90.77%` convergence / `839.4 ms` median in `cand19_dir_shift_ibl.json`, up to `91.37%` in `cand16_final_ibl.json` on the 672-point pure-IBL stress matrix). Pass `--no-amn` to silence discovery notices in standalone pure-IBL workflows.
 
 ### Discovery Order
 

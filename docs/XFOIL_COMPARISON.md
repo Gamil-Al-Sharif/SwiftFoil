@@ -2,7 +2,7 @@
 
 > Head-to-head validation of **SwiftFoil** against native **XFOIL 6.99** (`xfoil.exe`) using identical 160-panel coordinates, transition settings, and `PACC` / `DUMP` / `CPWR` outputs.
 
-![Commit](https://img.shields.io/badge/commit-1145dea-0284c7?style=flat-square) ![XFOIL](https://img.shields.io/badge/reference-XFOIL_6.99-111827?style=flat-square) ![Points](https://img.shields.io/badge/viscous_points-446-16a34a?style=flat-square) ![Convergence](https://img.shields.io/badge/SF_physics_conv-98.0%25-0284c7?style=flat-square) ![Attached MAE Cl](https://img.shields.io/badge/attached_MAE(Cl)-0.0029-7c3aed?style=flat-square) ![Attached MAE Cd](https://img.shields.io/badge/attached_MAE(Cd)-1.01_cnt-ea580c?style=flat-square) ![Solver Mode](https://img.shields.io/badge/mode-hybrid-0f766e?style=flat-square) ![Python](https://img.shields.io/badge/python-3.13.7-3776ab?style=flat-square)
+![Commit](https://img.shields.io/badge/commit-b528468-0284c7?style=flat-square) ![XFOIL](https://img.shields.io/badge/reference-XFOIL_6.99-111827?style=flat-square) ![Points](https://img.shields.io/badge/viscous_points-446-16a34a?style=flat-square) ![Convergence](https://img.shields.io/badge/SF_physics_conv-99.6%25-0284c7?style=flat-square) ![Attached MAE Cl](https://img.shields.io/badge/attached_MAE(Cl)-0.0030-7c3aed?style=flat-square) ![Attached MAE Cd](https://img.shields.io/badge/attached_MAE(Cd)-0.95_cnt-ea580c?style=flat-square) ![Solver Mode](https://img.shields.io/badge/mode-hybrid-0f766e?style=flat-square) ![Python](https://img.shields.io/badge/python-3.13.7-3776ab?style=flat-square)
 
 **Related docs:** [Documentation Index](INDEX.md) · [Benchmarks & Validation Hub](BENCHMARKS_AND_VALIDATION.md) · [Pure-IBL Formula Improvements](benchmarks/IBL_FORMULA_IMPROVEMENTS.md) · [Root Summary Pointer](../XFOIL_COMPARISON.md) · [Raw JSON Results](../xfoil_benchmark_results.json)
 
@@ -23,31 +23,31 @@
 
 ## Executive Summary
 
-Across **446 viscous sweep operating points** spanning Suites A–E (10 airfoil families, `Re = 1e5–6e6`, `Mach = 0.0–0.6`, natural/forced/environmental transition, and target-`Cl` sweeps), SwiftFoil converged **98.0% (437/446)** in its coupled viscous physics solver (`IBL` / `IBL+NN`) and **100.0% (446/446)** including `AeroMoE` stall fallback, compared to **94.2% (420/446)** for XFOIL 6.99.
+Across **446 viscous sweep operating points** spanning Suites A–E (10 airfoil families, `Re = 1e5–6e6`, `Mach = 0.0–0.6`, natural/forced/environmental transition, and target-`Cl` sweeps), SwiftFoil converged **99.6% (444/446)** in its coupled viscous physics solver (`IBL` / `IBL+NN`) and **100.0% (446/446)** including `AeroMoE` stall fallback, compared to **94.2% (420/446)** for XFOIL 6.99.
 
 | Metric | Full Range (All Paired Suites A–E) | Attached Core (Suite A, $-4^\circ \le \alpha \le +10^\circ$) | All SF incl. `AeroMoE` (Suites A–E) |
 | :--- | :---: | :---: | :---: |
 | Operating Points Evaluated | **446** | **—** | **446** |
 | XFOIL 6.99 Converged | **420 / 446 (94.2%)** | — | **420 / 446 (94.2%)** |
-| SwiftFoil Converged | **437 / 446 (98.0%)** (physics) | — | **446 / 446 (100.0%)** (total) |
-| Matched Pairs (`n`) vs. XFOIL 6.99 | **413** | **100** | **420** |
-| $\text{MAE}(C_l)$ / $\text{RMSE}(C_l)$ | **0.0091** / 0.0355 | **0.0029** / 0.0038 | 0.0101 / 0.0392 |
-| $\text{MAE}(C_d)$ / $\text{RMSE}(C_d)$ (counts) | **12.01** / 70.72 | **1.01** / 2.47 | 13.66 / 74.59 |
-| $\text{MAE}(C_m)$ / $\text{RMSE}(C_m)$ | **0.0017** / 0.0049 | **0.0007** / 0.0008 | 0.0023 / 0.0104 |
-| $\text{MAE}(X_{tr,u})$ / $\text{RMSE}(X_{tr,u})$ (c) | **0.0013** / 0.0035 | **0.0017** / 0.0057 | 0.0014 / 0.0037 |
-| Solver Breakdown (SF points) | `IBL`: 404 · `IBL+NN`: 33 | — | `AeroMoE`: 9 |
+| SwiftFoil Converged | **444 / 446 (99.6%)** (physics) | — | **446 / 446 (100.0%)** (total) |
+| Matched Pairs (`n`) vs. XFOIL 6.99 | **418** | **100** | **420** |
+| $\text{MAE}(C_l)$ / $\text{RMSE}(C_l)$ | **0.0077** / 0.0270 | **0.0030** / 0.0038 | 0.0086 / 0.0318 |
+| $\text{MAE}(C_d)$ / $\text{RMSE}(C_d)$ (counts) | **9.68** / 56.36 | **0.95** / 2.42 | 10.08 / 56.76 |
+| $\text{MAE}(C_m)$ / $\text{RMSE}(C_m)$ | **0.0017** / 0.0052 | **0.0007** / 0.0008 | 0.0022 / 0.0103 |
+| $\text{MAE}(X_{tr,u})$ / $\text{RMSE}(X_{tr,u})$ (c) | **0.0014** / 0.0038 | **0.0018** / 0.0062 | 0.0015 / 0.0040 |
+| Solver Breakdown (SF points) | `IBL`: 417 · `IBL+NN`: 27 | — | `AeroMoE`: 2 |
 
 ### Per-Suite Summary (Coupled Physics vs. XFOIL 6.99)
 
 | Suite | Eval | XFOIL Conv | SF Phys Conv | SF Total Conv | Matched (`n`) | MAE / RMSE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE / RMSE ($C_m$) | MAE ($X_{tr,u}$) | Solver Mix |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Suite A (10 Airfoils)** | 222 | 207/222 (93.2%) | 215/222 (96.8%) | 222/222 (100.0%) | 201 | 0.0136 / 0.0504 | 17.78 / 94.20 | 0.0019 / 0.0052 | 0.0014 | IBL:206, IBL+NN:9, AeroMoE:7 |
-| **Suite B (Re Sweep)** | 108 | 102/108 (94.4%) | 107/108 (99.1%) | 108/108 (100.0%) | 102 | 0.0054 / 0.0085 | 9.68 / 42.77 | 0.0018 / 0.0053 | 0.0016 | IBL:99, IBL+NN:8, AeroMoE:1 |
-| **Suite C (Mach Sweep)** | 56 | 52/56 (92.9%) | 55/56 (98.2%) | 56/56 (100.0%) | 51 | 0.0057 / 0.0073 | 0.89 / 1.42 | 0.0012 / 0.0014 | 0.0011 | IBL:44, IBL+NN:11, AeroMoE:1 |
-| **Suite D (Transition)** | 48 | 48/48 (100.0%) | 48/48 (100.0%) | 48/48 (100.0%) | 48 | 0.0034 / 0.0040 | 0.84 / 1.37 | 0.0008 / 0.0010 | 0.0005 | IBL:47, IBL+NN:1 |
-| **Suite E (Target-Cl)** | 12 | 11/12 (91.7%) | 12/12 (100.0%) | 12/12 (100.0%) | 11 | 0.0000 / 0.0000 | 28.42 / 92.91 | 0.0042 / 0.0113 | 0.0014 | IBL:8, IBL+NN:4 |
+| **Suite A (10 Airfoils)** | 222 | 207/222 (93.2%) | 222/222 (100.0%) | 222/222 (100.0%) | 207 | 0.0106 / 0.0377 | 13.68 / 72.78 | 0.0019 / 0.0047 | 0.0016 | IBL:218, IBL+NN:4 |
+| **Suite B (Re Sweep)** | 108 | 102/108 (94.4%) | 108/108 (100.0%) | 108/108 (100.0%) | 102 | 0.0055 / 0.0088 | 11.14 / 47.61 | 0.0023 / 0.0079 | 0.0016 | IBL:101, IBL+NN:7 |
+| **Suite C (Mach Sweep)** | 56 | 52/56 (92.9%) | 54/56 (96.4%) | 56/56 (100.0%) | 50 | 0.0056 / 0.0069 | 0.65 / 1.05 | 0.0012 / 0.0014 | 0.0012 | IBL:41, IBL+NN:13, AeroMoE:2 |
+| **Suite D (Transition)** | 48 | 48/48 (100.0%) | 48/48 (100.0%) | 48/48 (100.0%) | 48 | 0.0036 / 0.0043 | 0.74 / 1.18 | 0.0008 / 0.0010 | 0.0005 | IBL:45, IBL+NN:3 |
+| **Suite E (Target-Cl)** | 12 | 11/12 (91.7%) | 12/12 (100.0%) | 12/12 (100.0%) | 11 | 0.0000 / 0.0000 | 1.14 / 2.78 | 0.0008 / 0.0009 | 0.0007 | IBL:12 |
 | **Suite E (Inviscid)** *(excl. above)* | 18 | 18/18 | 18/18 | 18/18 | 18 | 0.00017 / 0.00020 | 0.00 / 0.00 | 0.00002 / 0.00003 | — | Inviscid |
-| **Suite B (Zero-Lift $C_l=0$)** *(excl. above)* | 48 | 44/48 | 48/48 | 48/48 | 44 | 0.00000 / 0.00000 | 32.44 / 152.53 | 0.0028 / 0.0129 | — | IBL:39, IBL+NN:9 |
+| **Suite B (Zero-Lift $C_l=0$)** *(excl. above)* | 48 | 44/48 | 48/48 | 48/48 | 44 | 0.00000 / 0.00000 | 33.44 / 148.58 | 0.0028 / 0.0127 | — | IBL:39, IBL+NN:9 |
 
 > [!NOTE]
 > The **446-point** headline viscous KPI covers Suites A, B (`Re` sweep), C (`Mach` sweep), D (transition), and E (target-`Cl`). Suite B's 48 single-point zero-lift solves, Suite E's 18 inviscid points, and Suite F's 2 nodal BL dumps are reported separately above and in their own sections.
@@ -66,8 +66,8 @@ Across **446 viscous sweep operating points** spanning Suites A–E (10 airfoil 
 
 | Field | Value |
 | :--- | :--- |
-| Timestamp (UTC) | `2026-12-19 02:11 UTC` |
-| Git Commit | `1145dea` |
+| Timestamp (UTC) | `2026-12-27 09:06 UTC` |
+| Git Commit | `b528468` |
 | SwiftFoil Version | `1.0.0` |
 | Reference Solver | XFOIL `6.99` (`xfoil.exe`) |
 | Panel Count | `160` |
@@ -81,16 +81,16 @@ Conditions: $Re = 1\times 10^6$, $M = 0.0$, $N_{crit} = 9.0$, free transition ($
 
 | Airfoil | Category | $t_{max}$ | XF Conv | SF Phys | SF Total | Paired `n` | MAE / RMSE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE ($C_m$) | MAE ($X_{tr,u}$) | Solver Mix | SF (s) | XF (s) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: | :---: |
-| NACA 0012 | Symmetric NACA | 12.0% | 33/33 | 33/33 | 33/33 | 33 | 0.0085 / 0.0168 | 3.19 / 9.69 | 0.0012 | 0.0004 | IBL:33 | 3.91 | 1.95 |
-| NACA 2412 | Standard GA NACA | 12.0% | 33/33 | 33/33 | 33/33 | 33 | 0.0074 / 0.0115 | 3.27 / 5.79 | 0.0014 | 0.0007 | IBL:31, IBL+NN:2 | 6.08 | 1.83 |
-| NACA 4412 | Moderate Camber NACA | 12.0% | 30/33 | 33/33 | 33/33 | 30 | 0.0309 / 0.0959 | 53.37 / 190.13 | 0.0039 | 0.0011 | IBL:31, IBL+NN:2 | 11.91 | 6.25 |
-| NACA 8412 | High-Camber NACA (8%) | 12.0% | 30/33 | 26/33 | 33/33 | 24 | 0.0065 / 0.0077 | 6.90 / 10.41 | 0.0016 | 0.0020 | IBL:24, IBL+NN:2, AeroMoE:7 | 169.30 | 7.18 |
-| NACA 23012 | 5-Digit NACA | 12.0% | 15/15 | 15/15 | 15/15 | 15 | 0.0387 / 0.1163 | 65.83 / 210.07 | 0.0037 | 0.0011 | IBL:14, IBL+NN:1 | 4.39 | 1.56 |
-| Eppler 387 | Laminar / Sailplane (.dat) | 9.1% | 9/15 | 15/15 | 15/15 | 9 | 0.0173 / 0.0318 | 21.95 / 42.00 | 0.0009 | 0.0069 | IBL:15 | 4.83 | 30.22 |
-| Clark-Y | Flat-Bottom Classic (.dat) | 11.7% | 14/15 | 15/15 | 15/15 | 14 | 0.0069 / 0.0102 | 10.92 / 21.88 | 0.0013 | 0.0013 | IBL:13, IBL+NN:2 | 7.38 | 2.62 |
-| SD7037 | Low-Re High-Lift (.dat) | 9.2% | 14/15 | 15/15 | 15/15 | 14 | 0.0052 / 0.0086 | 13.62 / 23.02 | 0.0014 | 0.0020 | IBL:15 | 4.71 | 4.06 |
-| CST Custom | 8-Weight CST Parameterized | 15.1% | 14/15 | 15/15 | 15/15 | 14 | 0.0058 / 0.0090 | 1.73 / 2.75 | 0.0012 | 0.0016 | IBL:15 | 2.54 | 2.09 |
-| NACA 0012 + Flap (0.75c, 5 deg) | TE Flap Deflection | 12.0% | 15/15 | 15/15 | 15/15 | 15 | 0.0094 / 0.0158 | 2.71 / 5.52 | 0.0015 | 0.0017 | IBL:15 | 2.40 | 1.36 |
+| NACA 0012 | Symmetric NACA | 12.0% | 33/33 | 33/33 | 33/33 | 33 | 0.0051 / 0.0076 | 3.14 / 8.45 | 0.0013 | 0.0004 | IBL:33 | 4.79 | 2.23 |
+| NACA 2412 | Standard GA NACA | 12.0% | 33/33 | 33/33 | 33/33 | 33 | 0.0073 / 0.0111 | 2.48 / 4.40 | 0.0013 | 0.0007 | IBL:31, IBL+NN:2 | 5.43 | 3.06 |
+| NACA 4412 | Moderate Camber NACA | 12.0% | 30/33 | 33/33 | 33/33 | 30 | 0.0301 / 0.0947 | 49.96 / 186.40 | 0.0038 | 0.0011 | IBL:33 | 6.73 | 7.22 |
+| NACA 8412 | High-Camber NACA (8%) | 12.0% | 30/33 | 33/33 | 33/33 | 30 | 0.0092 / 0.0119 | 16.60 / 29.17 | 0.0029 | 0.0029 | IBL:33 | 23.94 | 8.06 |
+| NACA 23012 | 5-Digit NACA | 12.0% | 15/15 | 15/15 | 15/15 | 15 | 0.0094 / 0.0215 | 6.97 / 18.11 | 0.0013 | 0.0012 | IBL:14, IBL+NN:1 | 4.75 | 1.28 |
+| Eppler 387 | Laminar / Sailplane (.dat) | 9.1% | 9/15 | 15/15 | 15/15 | 9 | 0.0111 / 0.0164 | 16.06 / 26.46 | 0.0006 | 0.0073 | IBL:15 | 4.71 | 30.17 |
+| Clark-Y | Flat-Bottom Classic (.dat) | 11.7% | 14/15 | 15/15 | 15/15 | 14 | 0.0061 / 0.0083 | 8.39 / 17.80 | 0.0013 | 0.0012 | IBL:14, IBL+NN:1 | 6.58 | 2.70 |
+| SD7037 | Low-Re High-Lift (.dat) | 9.2% | 14/15 | 15/15 | 15/15 | 14 | 0.0061 / 0.0109 | 15.82 / 25.95 | 0.0015 | 0.0011 | IBL:15 | 6.19 | 4.07 |
+| CST Custom | 8-Weight CST Parameterized | 15.1% | 14/15 | 15/15 | 15/15 | 14 | 0.0053 / 0.0077 | 2.19 / 4.77 | 0.0012 | 0.0019 | IBL:15 | 2.91 | 2.22 |
+| NACA 0012 + Flap (0.75c, 5 deg) | TE Flap Deflection | 12.0% | 15/15 | 15/15 | 15/15 | 15 | 0.0077 / 0.0122 | 2.04 / 3.90 | 0.0013 | 0.0019 | IBL:15 | 2.28 | 1.27 |
 
 ![NACA Families Polars](../comparison_plots/01_naca_families_polars.png)
 
@@ -102,73 +102,73 @@ Reynolds sweep spans $Re \in [10^5, 6\times 10^6]$ at $M = 0.0, N_{crit} = 9.0$ 
 
 | Airfoil | $Re$ | XF Conv | SF Phys | SF Total | Paired `n` | MAE / RMSE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE ($C_m$) | MAE ($X_{tr,u}$) | Solver Mix |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| NACA 2412 | 1e+05 | 9/9 | 9/9 | 9/9 | 9 | 0.0056 / 0.0087 | 5.01 / 11.41 | 0.0009 | 0.0032 | IBL:9 |
-| NACA 2412 | 2e+05 | 9/9 | 9/9 | 9/9 | 9 | 0.0050 / 0.0071 | 1.34 / 2.31 | 0.0010 | 0.0015 | IBL:9 |
-| NACA 2412 | 5e+05 | 9/9 | 9/9 | 9/9 | 9 | 0.0028 / 0.0041 | 0.78 / 1.53 | 0.0007 | 0.0006 | IBL:9 |
-| NACA 2412 | 1e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0029 / 0.0035 | 0.82 / 1.34 | 0.0007 | 0.0006 | IBL:8, IBL+NN:1 |
-| NACA 2412 | 3e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0030 / 0.0033 | 0.65 / 0.90 | 0.0007 | 0.0007 | IBL:9 |
-| NACA 2412 | 6e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0029 / 0.0032 | 0.75 / 1.06 | 0.0007 | 0.0009 | IBL:7, IBL+NN:2 |
-| NACA 8412 | 1e+05 | 6/9 | 8/9 | 9/9 | 6 | 0.0183 / 0.0228 | 44.90 / 61.29 | 0.0051 | 0.0027 | IBL:8, AeroMoE:1 |
-| NACA 8412 | 2e+05 | 8/9 | 9/9 | 9/9 | 8 | 0.0053 / 0.0076 | 15.24 / 37.92 | 0.0018 | 0.0006 | IBL:9 |
-| NACA 8412 | 5e+05 | 9/9 | 9/9 | 9/9 | 9 | 0.0052 / 0.0057 | 13.34 / 37.87 | 0.0028 | 0.0036 | IBL:7, IBL+NN:2 |
-| NACA 8412 | 1e+06 | 7/9 | 9/9 | 9/9 | 7 | 0.0094 / 0.0145 | 53.99 / 140.59 | 0.0075 | 0.0018 | IBL:8, IBL+NN:1 |
-| NACA 8412 | 3e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0048 / 0.0050 | 0.75 / 1.37 | 0.0011 | 0.0019 | IBL:8, IBL+NN:1 |
-| NACA 8412 | 6e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0049 / 0.0053 | 0.80 / 1.05 | 0.0011 | 0.0019 | IBL:8, IBL+NN:1 |
+| NACA 2412 | 1e+05 | 9/9 | 9/9 | 9/9 | 9 | 0.0054 / 0.0076 | 5.52 / 12.64 | 0.0009 | 0.0033 | IBL:7, IBL+NN:2 |
+| NACA 2412 | 2e+05 | 9/9 | 9/9 | 9/9 | 9 | 0.0051 / 0.0073 | 1.33 / 2.38 | 0.0010 | 0.0013 | IBL:7, IBL+NN:2 |
+| NACA 2412 | 5e+05 | 9/9 | 9/9 | 9/9 | 9 | 0.0031 / 0.0044 | 0.68 / 1.39 | 0.0007 | 0.0004 | IBL:9 |
+| NACA 2412 | 1e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0030 / 0.0037 | 0.70 / 1.12 | 0.0007 | 0.0007 | IBL:8, IBL+NN:1 |
+| NACA 2412 | 3e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0031 / 0.0034 | 0.57 / 0.79 | 0.0007 | 0.0008 | IBL:9 |
+| NACA 2412 | 6e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0030 / 0.0034 | 0.62 / 0.91 | 0.0007 | 0.0009 | IBL:8, IBL+NN:1 |
+| NACA 8412 | 1e+05 | 6/9 | 9/9 | 9/9 | 6 | 0.0181 / 0.0240 | 49.17 / 67.30 | 0.0050 | 0.0023 | IBL:9 |
+| NACA 8412 | 2e+05 | 8/9 | 9/9 | 9/9 | 8 | 0.0057 / 0.0087 | 17.69 / 44.13 | 0.0019 | 0.0007 | IBL:9 |
+| NACA 8412 | 5e+05 | 9/9 | 9/9 | 9/9 | 9 | 0.0057 / 0.0068 | 24.76 / 71.80 | 0.0077 | 0.0037 | IBL:9 |
+| NACA 8412 | 1e+06 | 7/9 | 9/9 | 9/9 | 7 | 0.0094 / 0.0142 | 54.28 / 141.66 | 0.0075 | 0.0018 | IBL:9 |
+| NACA 8412 | 3e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0049 / 0.0052 | 0.68 / 1.34 | 0.0011 | 0.0019 | IBL:9 |
+| NACA 8412 | 6e+06 | 9/9 | 9/9 | 9/9 | 9 | 0.0051 / 0.0055 | 0.71 / 0.95 | 0.0012 | 0.0020 | IBL:8, IBL+NN:1 |
 
 ### Zero-Lift ($C_l = 0.0$) Across Low Re & Moderate Mach
 
-Across **NACA 0012 / 2412 / 4412** (`35` paired physics solves), zero-lift drag matched XFOIL 6.99 to **0.48 counts MAE** (`RMSE = 0.85 counts`) and **0.012° MAE($\alpha$)**. Including the deeply separated **NACA 8412** negative-stall cliff (`44` total paired physics solves), overall zero-lift $\text{MAE}(C_d) = 32.44$ counts.
+Across **NACA 0012 / 2412 / 4412** (`35` paired physics solves), zero-lift drag matched XFOIL 6.99 to **0.45 counts MAE** (`RMSE = 0.89 counts`) and **0.011° MAE($\alpha$)**. Including the deeply separated **NACA 8412** negative-stall cliff (`44` total paired physics solves), overall zero-lift $\text{MAE}(C_d) = 33.44$ counts.
 
 | Airfoil | $Re$ | Mach | SF Solver | SF $\alpha$ (°) | XFOIL $\alpha$ (°) | SF $C_d$ (cnt) | XFOIL $C_d$ (cnt) | $|\Delta C_d|$ (cnt) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| NACA 0012 | 2e+05 | 0.0 | IBL | -0.009 | -0.000 | 101.98 | 102.00 | 0.02 |
-| NACA 0012 | 2e+05 | 0.2 | IBL | 0.001 | -0.000 | 101.77 | 101.70 | 0.07 |
+| NACA 0012 | 2e+05 | 0.0 | IBL+NN | 0.003 | -0.000 | 101.99 | 102.00 | 0.01 |
+| NACA 0012 | 2e+05 | 0.2 | IBL+NN | 0.001 | -0.000 | 101.80 | 101.70 | 0.10 |
 | NACA 0012 | 2e+05 | 0.4 | IBL | 0.001 | -0.000 | 102.04 | 101.90 | 0.14 |
-| NACA 0012 | 5e+05 | 0.0 | IBL+NN | 0.001 | -0.000 | 61.14 | 61.70 | 0.56 |
-| NACA 0012 | 5e+05 | 0.2 | IBL+NN | 0.001 | -0.000 | 62.55 | 62.80 | 0.25 |
+| NACA 0012 | 5e+05 | 0.0 | IBL+NN | 0.001 | -0.000 | 61.40 | 61.70 | 0.30 |
+| NACA 0012 | 5e+05 | 0.2 | IBL | 0.001 | -0.000 | 62.55 | 62.80 | 0.25 |
 | NACA 0012 | 5e+05 | 0.4 | IBL+NN | 0.001 | -0.000 | 66.48 | 66.70 | 0.22 |
-| NACA 0012 | 1e+06 | 0.0 | IBL | 0.001 | -0.000 | 53.82 | 54.00 | 0.18 |
+| NACA 0012 | 1e+06 | 0.0 | IBL | 0.001 | -0.000 | 53.79 | 54.00 | 0.21 |
 | NACA 0012 | 1e+06 | 0.2 | IBL | 0.001 | -0.000 | 54.86 | 55.20 | 0.34 |
 | NACA 0012 | 1e+06 | 0.4 | IBL+NN | 0.001 | -0.000 | 58.46 | 58.60 | 0.14 |
-| NACA 0012 | 3e+06 | 0.0 | IBL | 0.001 | 0.000 | 50.81 | 51.00 | 0.19 |
-| NACA 0012 | 3e+06 | 0.2 | IBL | 0.001 | -0.000 | 51.38 | 51.60 | 0.22 |
-| NACA 0012 | 3e+06 | 0.4 | IBL | 0.001 | -0.000 | 53.42 | 53.50 | 0.08 |
-| NACA 2412 | 2e+05 | 0.0 | IBL | -1.976 | -2.015 | 110.99 | 111.60 | 0.61 |
-| NACA 2412 | 2e+05 | 0.2 | IBL+NN | -2.015 | -2.050 | 113.22 | 113.80 | 0.58 |
-| NACA 2412 | 2e+05 | 0.4 | IBL | -2.099 | -2.121 | 121.35 | 121.70 | 0.35 |
-| NACA 2412 | 5e+05 | 0.0 | IBL | -2.250 | -2.245 | 77.51 | 78.00 | 0.49 |
-| NACA 2412 | 5e+05 | 0.2 | IBL | -2.247 | -2.241 | 79.32 | 79.40 | 0.08 |
-| NACA 2412 | 5e+05 | 0.4 | IBL | -2.248 | -2.227 | 83.76 | 84.20 | 0.44 |
-| NACA 2412 | 1e+06 | 0.0 | IBL | -2.212 | -2.198 | 66.68 | 66.90 | 0.22 |
-| NACA 2412 | 1e+06 | 0.2 | IBL | -2.207 | -2.196 | 67.78 | 67.90 | 0.12 |
+| NACA 0012 | 3e+06 | 0.0 | IBL+NN | 0.001 | 0.000 | 50.85 | 51.00 | 0.15 |
+| NACA 0012 | 3e+06 | 0.2 | IBL | 0.001 | -0.000 | 51.37 | 51.60 | 0.23 |
+| NACA 0012 | 3e+06 | 0.4 | IBL | 0.001 | -0.000 | 53.36 | 53.50 | 0.14 |
+| NACA 2412 | 2e+05 | 0.0 | IBL | -1.979 | -2.015 | 110.98 | 111.60 | 0.62 |
+| NACA 2412 | 2e+05 | 0.2 | IBL | -2.016 | -2.050 | 113.11 | 113.80 | 0.69 |
+| NACA 2412 | 2e+05 | 0.4 | IBL | -2.100 | -2.121 | 121.34 | 121.70 | 0.36 |
+| NACA 2412 | 5e+05 | 0.0 | IBL | -2.251 | -2.245 | 77.85 | 78.00 | 0.15 |
+| NACA 2412 | 5e+05 | 0.2 | IBL | -2.247 | -2.241 | 79.30 | 79.40 | 0.10 |
+| NACA 2412 | 5e+05 | 0.4 | IBL | -2.235 | -2.227 | 84.10 | 84.20 | 0.10 |
+| NACA 2412 | 1e+06 | 0.0 | IBL | -2.212 | -2.198 | 66.67 | 66.90 | 0.23 |
+| NACA 2412 | 1e+06 | 0.2 | IBL | -2.207 | -2.196 | 67.84 | 67.90 | 0.06 |
 | NACA 2412 | 1e+06 | 0.4 | IBL | -2.191 | -2.180 | 71.57 | 71.70 | 0.13 |
-| NACA 2412 | 3e+06 | 0.0 | IBL | -2.159 | -2.151 | 58.32 | 58.60 | 0.28 |
-| NACA 2412 | 3e+06 | 0.2 | IBL | -2.155 | -2.148 | 59.15 | 59.30 | 0.15 |
-| NACA 2412 | 3e+06 | 0.4 | IBL | -2.141 | -2.134 | 61.45 | 61.70 | 0.25 |
-| NACA 4412 | 2e+05 | 0.0 | IBL | -4.016 | -4.044 | 167.31 | 167.80 | 0.49 |
-| NACA 4412 | 2e+05 | 0.2 | IBL | -4.046 | -4.078 | 170.60 | 173.60 | 3.00 |
-| NACA 4412 | 2e+05 | 0.4 | IBL | -3.997 | -4.082 | 186.71 | 190.00 | 3.29 |
-| NACA 4412 | 5e+05 | 0.0 | IBL | -4.329 | -4.325 | 102.14 | 102.80 | 0.66 |
-| NACA 4412 | 5e+05 | 0.2 | IBL | -4.316 | -4.308 | 104.69 | 104.80 | 0.11 |
-| NACA 4412 | 5e+05 | 0.4 | IBL+NN | -4.261 | -4.255 | 113.19 | 113.20 | 0.01 |
-| NACA 4412 | 1e+06 | 0.0 | IBL+NN | -4.289 | -4.277 | 81.04 | 81.40 | 0.36 |
-| NACA 4412 | 1e+06 | 0.2 | IBL | -4.275 | -4.262 | 82.66 | 83.30 | 0.64 |
-| NACA 4412 | 1e+06 | 0.4 | IBL+NN | -4.218 | -4.210 | 87.76 | 88.80 | 1.04 |
-| NACA 4412 | 3e+06 | 0.0 | IBL | -4.232 | N/A | 64.94 | N/A | N/A |
-| NACA 4412 | 3e+06 | 0.2 | IBL+NN | -4.218 | -4.211 | 65.82 | 66.30 | 0.48 |
-| NACA 4412 | 3e+06 | 0.4 | IBL | -4.162 | -4.157 | 68.86 | 69.60 | 0.74 |
-| NACA 8412 | 2e+05 | 0.0 | IBL | -9.758 | N/A | 1088.66 | N/A | N/A |
-| NACA 8412 | 2e+05 | 0.2 | IBL | -10.062 | -9.833 | 1135.24 | 1140.80 | 5.56 |
-| NACA 8412 | 2e+05 | 0.4 | IBL | -11.028 | -13.419 | 1284.51 | 1436.20 | 151.69 |
-| NACA 8412 | 5e+05 | 0.0 | IBL | -11.668 | -14.447 | 1162.31 | 1378.10 | 215.79 |
-| NACA 8412 | 5e+05 | 0.2 | IBL | -12.035 | -11.880 | 1221.14 | 1228.30 | 7.16 |
-| NACA 8412 | 5e+05 | 0.4 | IBL | -13.073 | -12.895 | 1382.23 | 1385.70 | 3.47 |
-| NACA 8412 | 1e+06 | 0.0 | IBL | -12.107 | -8.279 | 1164.56 | 188.70 | 975.86 |
-| NACA 8412 | 1e+06 | 0.2 | IBL | -12.610 | N/A | 1232.95 | N/A | N/A |
-| NACA 8412 | 1e+06 | 0.4 | IBL | -13.863 | -13.145 | 1414.93 | 1374.70 | 40.23 |
-| NACA 8412 | 3e+06 | 0.0 | IBL | -8.240 | -8.227 | 96.39 | 92.20 | 4.19 |
-| NACA 8412 | 3e+06 | 0.2 | IBL | -8.164 | -8.146 | 107.64 | 101.00 | 6.64 |
-| NACA 8412 | 3e+06 | 0.4 | IBL | -13.556 | N/A | 1347.73 | N/A | N/A |
+| NACA 2412 | 3e+06 | 0.0 | IBL | -2.159 | -2.151 | 58.33 | 58.60 | 0.27 |
+| NACA 2412 | 3e+06 | 0.2 | IBL | -2.156 | -2.148 | 59.21 | 59.30 | 0.09 |
+| NACA 2412 | 3e+06 | 0.4 | IBL | -2.141 | -2.134 | 61.48 | 61.70 | 0.22 |
+| NACA 4412 | 2e+05 | 0.0 | IBL | -4.020 | -4.044 | 167.72 | 167.80 | 0.08 |
+| NACA 4412 | 2e+05 | 0.2 | IBL | -4.049 | -4.078 | 170.65 | 173.60 | 2.95 |
+| NACA 4412 | 2e+05 | 0.4 | IBL | -4.003 | -4.082 | 186.10 | 190.00 | 3.90 |
+| NACA 4412 | 5e+05 | 0.0 | IBL | -4.331 | -4.325 | 102.24 | 102.80 | 0.56 |
+| NACA 4412 | 5e+05 | 0.2 | IBL+NN | -4.315 | -4.308 | 104.53 | 104.80 | 0.27 |
+| NACA 4412 | 5e+05 | 0.4 | IBL | -4.262 | -4.255 | 113.10 | 113.20 | 0.10 |
+| NACA 4412 | 1e+06 | 0.0 | IBL+NN | -4.288 | -4.277 | 81.14 | 81.40 | 0.26 |
+| NACA 4412 | 1e+06 | 0.2 | IBL | -4.275 | -4.262 | 82.70 | 83.30 | 0.60 |
+| NACA 4412 | 1e+06 | 0.4 | IBL | -4.219 | -4.210 | 87.91 | 88.80 | 0.89 |
+| NACA 4412 | 3e+06 | 0.0 | IBL | -4.232 | N/A | 64.99 | N/A | N/A |
+| NACA 4412 | 3e+06 | 0.2 | IBL | -4.218 | -4.211 | 65.97 | 66.30 | 0.33 |
+| NACA 4412 | 3e+06 | 0.4 | IBL | -4.162 | -4.157 | 68.97 | 69.60 | 0.63 |
+| NACA 8412 | 2e+05 | 0.0 | IBL | -9.615 | N/A | 1048.50 | N/A | N/A |
+| NACA 8412 | 2e+05 | 0.2 | IBL+NN | -9.934 | -9.833 | 1110.70 | 1140.80 | 30.10 |
+| NACA 8412 | 2e+05 | 0.4 | IBL | -11.007 | -13.419 | 1278.24 | 1436.20 | 157.96 |
+| NACA 8412 | 5e+05 | 0.0 | IBL | -11.639 | -14.447 | 1153.56 | 1378.10 | 224.54 |
+| NACA 8412 | 5e+05 | 0.2 | IBL | -11.948 | -11.880 | 1195.37 | 1228.30 | 32.93 |
+| NACA 8412 | 5e+05 | 0.4 | IBL | -13.012 | -12.895 | 1362.90 | 1385.70 | 22.80 |
+| NACA 8412 | 1e+06 | 0.0 | IBL | -11.953 | -8.279 | 1133.28 | 188.70 | 944.58 |
+| NACA 8412 | 1e+06 | 0.2 | IBL | -12.340 | N/A | 1178.41 | N/A | N/A |
+| NACA 8412 | 1e+06 | 0.4 | IBL | -13.843 | -13.145 | 1409.17 | 1374.70 | 34.47 |
+| NACA 8412 | 3e+06 | 0.0 | IBL | -8.238 | -8.227 | 94.14 | 92.20 | 1.94 |
+| NACA 8412 | 3e+06 | 0.2 | IBL | -8.163 | -8.146 | 107.25 | 101.00 | 6.25 |
+| NACA 8412 | 3e+06 | 0.4 | IBL | -13.552 | N/A | 1346.90 | N/A | N/A |
 
 ![Reynolds and Cl=0 Comparison](../comparison_plots/03_reynolds_and_cl0_sweep.png)
 
@@ -178,14 +178,14 @@ Conditions: $M \in [0.0, 0.2, 0.4, 0.6]$, $Re = 3\times 10^6$, $N_{crit} = 9.0$ 
 
 | Airfoil | Mach | XF Conv | SF Phys | SF Total | Paired `n` | MAE / RMSE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE / RMSE ($C_m$) | Solver Mix |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| NACA 2412 | 0.0 | 7/7 | 7/7 | 7/7 | 7 | 0.0030 / 0.0031 | 0.55 / 0.76 | 0.0007 / 0.0007 | IBL:7 |
-| NACA 2412 | 0.2 | 7/7 | 7/7 | 7/7 | 7 | 0.0034 / 0.0036 | 0.42 / 0.53 | 0.0008 / 0.0008 | IBL:6, IBL+NN:1 |
-| NACA 2412 | 0.4 | 6/7 | 7/7 | 7/7 | 6 | 0.0042 / 0.0046 | 0.79 / 1.18 | 0.0009 / 0.0010 | IBL:7 |
-| NACA 2412 | 0.6 | 7/7 | 6/7 | 7/7 | 6 | 0.0058 / 0.0067 | 1.10 / 1.69 | 0.0011 / 0.0012 | IBL:4, IBL+NN:2, AeroMoE:1 |
-| NACA 8412 | 0.0 | 7/7 | 7/7 | 7/7 | 7 | 0.0048 / 0.0051 | 0.36 / 0.43 | 0.0011 / 0.0012 | IBL:6, IBL+NN:1 |
-| NACA 8412 | 0.2 | 7/7 | 7/7 | 7/7 | 7 | 0.0052 / 0.0054 | 0.43 / 0.52 | 0.0012 / 0.0012 | IBL:5, IBL+NN:2 |
-| NACA 8412 | 0.4 | 4/7 | 7/7 | 7/7 | 4 | 0.0043 / 0.0048 | 1.36 / 1.95 | 0.0010 / 0.0011 | IBL:6, IBL+NN:1 |
-| NACA 8412 | 0.6 | 7/7 | 7/7 | 7/7 | 7 | 0.0141 / 0.0154 | 2.32 / 2.76 | 0.0027 / 0.0029 | IBL:3, IBL+NN:4 |
+| NACA 2412 | 0.0 | 7/7 | 7/7 | 7/7 | 7 | 0.0031 / 0.0033 | 0.51 / 0.68 | 0.0007 / 0.0007 | IBL:7 |
+| NACA 2412 | 0.2 | 7/7 | 7/7 | 7/7 | 7 | 0.0035 / 0.0037 | 0.35 / 0.41 | 0.0008 / 0.0008 | IBL:6, IBL+NN:1 |
+| NACA 2412 | 0.4 | 6/7 | 7/7 | 7/7 | 6 | 0.0044 / 0.0050 | 0.63 / 0.99 | 0.0009 / 0.0011 | IBL:5, IBL+NN:2 |
+| NACA 2412 | 0.6 | 7/7 | 6/7 | 7/7 | 6 | 0.0058 / 0.0066 | 1.08 / 1.72 | 0.0011 / 0.0012 | IBL:3, IBL+NN:3, AeroMoE:1 |
+| NACA 8412 | 0.0 | 7/7 | 7/7 | 7/7 | 7 | 0.0051 / 0.0054 | 0.29 / 0.36 | 0.0012 / 0.0012 | IBL:7 |
+| NACA 8412 | 0.2 | 7/7 | 7/7 | 7/7 | 7 | 0.0053 / 0.0056 | 0.33 / 0.44 | 0.0012 / 0.0013 | IBL:6, IBL+NN:1 |
+| NACA 8412 | 0.4 | 4/7 | 7/7 | 7/7 | 4 | 0.0048 / 0.0053 | 0.53 / 0.63 | 0.0011 / 0.0012 | IBL:6, IBL+NN:1 |
+| NACA 8412 | 0.6 | 7/7 | 6/7 | 7/7 | 6 | 0.0134 / 0.0144 | 1.58 / 1.96 | 0.0024 / 0.0025 | IBL:1, IBL+NN:5, AeroMoE:1 |
 
 ![Mach Compressibility Sweep](../comparison_plots/04_mach_compressibility.png)
 
@@ -195,12 +195,12 @@ Conditions: NACA 2412, $Re = 1\times 10^6$, $M = 0.0$, $\alpha \in [-2^\circ, +1
 
 | Case | Eff. $N_{crit}$ | XF Conv | SF Phys | Paired `n` | MAE / RMSE ($C_d$ cnt) | MAE ($X_{tr,u}$) | MAE ($X_{tr,l}$) | Solver Mix |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| Ncrit = 3.0 (High Turb) | 3.000 | 8/8 | 8/8 | 8 | 0.71 / 0.97 | 0.0004 | 0.0068 | IBL:8 |
-| Ncrit = 9.0 (Baseline) | 9.000 | 8/8 | 8/8 | 8 | 0.88 / 1.41 | 0.0006 | 0.0006 | IBL:7, IBL+NN:1 |
-| Ncrit = 12.0 (Low Turb) | 12.000 | 8/8 | 8/8 | 8 | 0.84 / 1.51 | 0.0007 | 0.0045 | IBL:8 |
-| Forced Trip Xtr=(0.30, 0.30) | 9.000 | 8/8 | 8/8 | 8 | 0.89 / 1.38 | 0.0007 | 0.0001 | IBL:8 |
-| Asymmetric Trip Xtr=(0.05, 0.50) | 9.000 | 8/8 | 8/8 | 8 | 0.85 / 1.40 | 0.0001 | 0.0000 | IBL:8 |
-| Env -Tu 0.002 -ks 0.0005 (N_eff=4.985) | 4.985 | 8/8 | 8/8 | 8 | 0.88 / 1.47 | 0.0006 | 0.0010 | IBL:8 |
+| Ncrit = 3.0 (High Turb) | 3.000 | 8/8 | 8/8 | 8 | 0.59 / 0.80 | 0.0004 | 0.0068 | IBL:8 |
+| Ncrit = 9.0 (Baseline) | 9.000 | 8/8 | 8/8 | 8 | 0.75 / 1.19 | 0.0007 | 0.0088 | IBL:7, IBL+NN:1 |
+| Ncrit = 12.0 (Low Turb) | 12.000 | 8/8 | 8/8 | 8 | 0.84 / 1.37 | 0.0007 | 0.0046 | IBL:8 |
+| Forced Trip Xtr=(0.30, 0.30) | 9.000 | 8/8 | 8/8 | 8 | 0.77 / 1.16 | 0.0007 | 0.0000 | IBL:8 |
+| Asymmetric Trip Xtr=(0.05, 0.50) | 9.000 | 8/8 | 8/8 | 8 | 0.72 / 1.16 | 0.0001 | 0.0000 | IBL:8 |
+| Env -Tu 0.002 -ks 0.0005 (N_eff=4.985) | 4.985 | 8/8 | 8/8 | 8 | 0.78 / 1.30 | 0.0005 | 0.0011 | IBL:6, IBL+NN:2 |
 
 ![Transition Ncrit Trips Tu ks](../comparison_plots/05_transition_ncrit_trips_tu_ks.png)
 
@@ -210,8 +210,8 @@ Target-$C_l$ sweeps prescribe $C_l \in [0.0, 1.25]$ (step `0.25`) at $Re = 10^6,
 
 | Mode / Airfoil | Targets | XF Conv | SF Phys | Paired `n` | MAE / RMSE ($\alpha$, °) | MAE ($C_l$) | MAE / RMSE ($C_d$ cnt) | MAE / RMSE ($C_m$) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Target-$C_l$: NACA 2412 ($M=0.2$) | 0.0..1.25 | 6/6 | 6/6 | 6 | 0.0295 / 0.0346 | 0.00000 | 0.30 / 0.40 | 0.0007 / 0.0009 |
-| Target-$C_l$: NACA 8412 ($M=0.2$) | 0.0..1.25 | 5/6 | 6/6 | 5 | 0.0704 / 0.0925 | 0.00000 | 62.15 / 137.81 | 0.0083 / 0.0168 |
+| Target-$C_l$: NACA 2412 ($M=0.2$) | 0.0..1.25 | 6/6 | 6/6 | 6 | 0.0281 / 0.0334 | 0.00000 | 0.27 / 0.34 | 0.0007 / 0.0008 |
+| Target-$C_l$: NACA 8412 ($M=0.2$) | 0.0..1.25 | 5/6 | 6/6 | 5 | 0.0339 / 0.0385 | 0.00000 | 2.18 / 4.10 | 0.0009 / 0.0010 |
 | Inviscid: NACA 0012 | -8..+12° | 9/9 | 9/9 | 9 | 0.0000 / 0.0000 | 0.00014 | 0.00 / 0.00 | 0.00001 / 0.00001 |
 | Inviscid: NACA 2412 | -8..+12° | 9/9 | 9/9 | 9 | 0.0000 / 0.0000 | 0.00021 | 0.00 / 0.00 | 0.00003 / 0.00005 |
 
@@ -223,43 +223,39 @@ Nodal comparisons extracted via XFOIL `DUMP` + `CPWR` against SwiftFoil's post-p
 
 | Case | SF Solver | SF $C_l$ / XF $C_l$ | SF $C_d$ / XF $C_d$ (cnt) | SF $C_m$ / XF $C_m$ | SF $X_{tr,u}$ / XF $X_{tr,u}$ |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **NACA 2412 (alpha=4, Re=1e6, M=0.2)** | `IBL` | 0.7369 / 0.7314 | 70.66 / 70.80 | -0.0590 / -0.0579 | 0.386 / 0.387 |
-| **Eppler 387 (alpha=6, Re=2e5, M=0.0)** | `IBL` | 1.0597 / 1.0598 | 130.38 / 129.20 | -0.0797 / -0.0797 | 0.518 / 0.510 |
+| **NACA 2412 (alpha=4, Re=1e6, M=0.2)** | `IBL` | 0.7369 / 0.7314 | 70.67 / 70.80 | -0.0590 / -0.0579 | 0.386 / 0.387 |
+| **Eppler 387 (alpha=6, Re=2e5, M=0.0)** | `IBL` | 1.0595 / 1.0598 | 130.31 / 129.20 | -0.0797 / -0.0797 | 0.518 / 0.510 |
 
 ![BL Profiles and Summary](../comparison_plots/07_bl_profiles_and_summary.png)
 
 ## Accuracy & Convergence Analysis
 
-- **Attached Core & Separation-Bubble Fidelity**: Across the attached polar core (`-4° <= α <= +10°`, `100` paired physics points), SwiftFoil achieves $\text{MAE}(C_l) = 0.0029$ (`RMSE = 0.0038`), $\text{MAE}(C_d) = 1.01$ counts (`RMSE = 2.47`), $\text{MAE}(C_m) = 0.0007$, and $\text{MAE}(X_{tr,u}) = 0.0017$ c. On **Eppler 387** (`Re = 2e5, α = 6°`), SwiftFoil resolves the laminar separation bubble displacement peak ($\delta^*$) with `Cl = 1.0597` (XF: `1.0598`), `Cd = 0.01304` (XF: `0.01292`), and `Xtr_u = 0.518` (XF: `0.510`).
-- **Higher Stall & Cliff Convergence**: Across all `446` viscous sweep points, SwiftFoil converged **98.0% (437/446)** in coupled physics (`IBL`: `404`, `IBL+NN`: `33`) and **100.0% (446/446)** with `AeroMoE` fallback (`9` pts), versus **94.2% (420/446)** for XFOIL 6.99.
-- **Transition, Forced-Trip & Environmental `-Tu`/`-ks` Parity**: Running SwiftFoil with `-Tu 0.002 -ks 0.0005` (`effective Ncrit = 4.985`) matched XFOIL at `N = 4.985` to **0.88 counts MAE($C_d$)** and **0.0006 c MAE($X_{tr,u}$)**. Symmetric (`0.30, 0.30`) and asymmetric (`0.05, 0.50`) forced trips matched to **0.89 / 0.85 counts MAE($C_d$)**, **0.0007 / 0.0001 c MAE($X_{tr,u}$)**, and **0.0001 / 0.0000 c MAE($X_{tr,l}$)**.
-- **Target-$C_l$, Compressibility & Inviscid Parity**: `NACA 2412` target-$C_l$ (`0.0..1.25` at `M = 0.2`) achieved `MAE(α) = 0.0295°` and `MAE(Cd) = 0.30 counts`. Inviscid potential flow matched within `0.00014–0.00021 Cl` and `<= 0.00003 Cm`.
-- **Zero-Lift Bifurcation Example**: On `NACA 8412` at `Re = 1e6, M = 0.0, Cl = 0.0`, SwiftFoil (`IBL`) settled at `α = -12.107°`, `Cd = 1164.56` cnt while XFOIL 6.99 settled at `α = -8.279°`, `Cd = 188.70` cnt.
-- **Post-Stall / Bifurcation Outliers Driving Aggregate Drag RMSE** (10 paired points with $|\Delta C_d| > 100$ counts):
-  - `Suite A` / **NACA 4412** at `α=-12°`: SF=`259.0` cnt vs. XF=`1165.2` cnt (`Δ=906.2` cnt, solver=`IBL`)
-  - `Suite A` / **NACA 4412** at `α=-14°`: SF=`1433.2` cnt vs. XF=`926.6` cnt (`Δ=506.6` cnt, solver=`IBL`)
-  - `Suite A` / **NACA 23012** at `α=-10°`: SF=`368.0` cnt vs. XF=`221.2` cnt (`Δ=146.8` cnt, solver=`IBL`)
-  - `Suite A` / **NACA 23012** at `α=-12°`: SF=`1151.4` cnt vs. XF=`351.5` cnt (`Δ=799.9` cnt, solver=`IBL`)
-  - `Suite A` / **Eppler 387** at `α=16°`: SF=`1134.2` cnt vs. XF=`1015.4` cnt (`Δ=118.8` cnt, solver=`IBL`)
-  - `Suite B` / **NACA 8412 Re=1e+05** at `α=-4°`: SF=`597.0` cnt vs. XF=`699.9` cnt (`Δ=102.9` cnt, solver=`IBL`)
-  - `Suite B` / **NACA 8412 Re=2e+05** at `α=-4°`: SF=`299.0` cnt vs. XF=`406.0` cnt (`Δ=107.0` cnt, solver=`IBL`)
-  - `Suite B` / **NACA 8412 Re=5e+05** at `α=-6°`: SF=`518.7` cnt vs. XF=`405.1` cnt (`Δ=113.6` cnt, solver=`IBL+NN`)
-  - `Suite B` / **NACA 8412 Re=1e+06** at `α=-6°`: SF=`118.7` cnt vs. XF=`490.6` cnt (`Δ=371.9` cnt, solver=`IBL`)
-  - `Suite E` / **Target-Cl NACA8412** at `Cl=0.25`: SF=`428.3` cnt vs. XF=`120.1` cnt (`Δ=308.2` cnt, solver=`IBL`)
+- **Attached Core & Separation-Bubble Fidelity**: Across the attached polar core (`-4° <= α <= +10°`, `100` paired physics points), SwiftFoil achieves $\text{MAE}(C_l) = 0.0030$ (`RMSE = 0.0038`), $\text{MAE}(C_d) = 0.95$ counts (`RMSE = 2.42`), $\text{MAE}(C_m) = 0.0007$, and $\text{MAE}(X_{tr,u}) = 0.0018$ c. On **Eppler 387** (`Re = 2e5, α = 6°`), SwiftFoil resolves the laminar separation bubble displacement peak ($\delta^*$) with `Cl = 1.0595` (XF: `1.0598`), `Cd = 0.01303` (XF: `0.01292`), and `Xtr_u = 0.518` (XF: `0.510`).
+- **Higher Stall & Cliff Convergence**: Across all `446` viscous sweep points, SwiftFoil converged **99.6% (444/446)** in coupled physics (`IBL`: `417`, `IBL+NN`: `27`) and **100.0% (446/446)** with `AeroMoE` fallback (`2` pts), versus **94.2% (420/446)** for XFOIL 6.99.
+- **Transition, Forced-Trip & Environmental `-Tu`/`-ks` Parity**: Running SwiftFoil with `-Tu 0.002 -ks 0.0005` (`effective Ncrit = 4.985`) matched XFOIL at `N = 4.985` to **0.78 counts MAE($C_d$)** and **0.0005 c MAE($X_{tr,u}$)**. Symmetric (`0.30, 0.30`) and asymmetric (`0.05, 0.50`) forced trips matched to **0.77 / 0.72 counts MAE($C_d$)**, **0.0007 / 0.0001 c MAE($X_{tr,u}$)**, and **0.0000 / 0.0000 c MAE($X_{tr,l}$)**.
+- **Target-$C_l$, Compressibility & Inviscid Parity**: `NACA 2412` target-$C_l$ (`0.0..1.25` at `M = 0.2`) achieved `MAE(α) = 0.0281°` and `MAE(Cd) = 0.27 counts`. Inviscid potential flow matched within `0.00014–0.00021 Cl` and `<= 0.00003 Cm`.
+- **Zero-Lift Bifurcation Example**: On `NACA 8412` at `Re = 1e6, M = 0.0, Cl = 0.0`, SwiftFoil (`IBL`) settled at `α = -11.953°`, `Cd = 1133.28` cnt while XFOIL 6.99 settled at `α = -8.279°`, `Cd = 188.70` cnt.
+- **Post-Stall / Bifurcation Outliers Driving Aggregate Drag RMSE** (6 paired points with $|\Delta C_d| > 100$ counts):
+  - `Suite A` / **NACA 4412** at `α=-12°`: SF=`245.3` cnt vs. XF=`1165.2` cnt (`Δ=919.9` cnt, solver=`IBL`)
+  - `Suite A` / **NACA 4412** at `α=-14°`: SF=`1366.1` cnt vs. XF=`926.6` cnt (`Δ=439.5` cnt, solver=`IBL`)
+  - `Suite B` / **NACA 8412 Re=1e+05** at `α=-4°`: SF=`586.6` cnt vs. XF=`699.9` cnt (`Δ=113.3` cnt, solver=`IBL`)
+  - `Suite B` / **NACA 8412 Re=2e+05** at `α=-4°`: SF=`281.4` cnt vs. XF=`406.0` cnt (`Δ=124.6` cnt, solver=`IBL`)
+  - `Suite B` / **NACA 8412 Re=5e+05** at `α=-6°`: SF=`189.7` cnt vs. XF=`405.1` cnt (`Δ=215.4` cnt, solver=`IBL`)
+  - `Suite B` / **NACA 8412 Re=1e+06** at `α=-6°`: SF=`115.8` cnt vs. XF=`490.6` cnt (`Δ=374.8` cnt, solver=`IBL`)
 
 ## Wall-Clock Runtime Notes
 
 | Suite | SwiftFoil Total Wall Time (s) | XFOIL 6.99 Total Wall Time (s) |
 | :--- | :---: | :---: |
-| Suite A (10 Airfoils) | 217.45 | 59.12 |
-| Suite B (Re Sweep) | 134.48 | 19.26 |
-| Suite C (Mach Sweep) | 138.17 | 10.60 |
-| Suite D (Transition) | 9.86 | 2.75 |
-| Suite E (Target-Cl) | 25.55 | 2.55 |
-| **Total (Suites A–E)** | **525.51** | **94.27** |
+| Suite A (10 Airfoils) | 68.30 | 62.27 |
+| Suite B (Re Sweep) | 143.64 | 20.03 |
+| Suite C (Mach Sweep) | 157.55 | 11.14 |
+| Suite D (Transition) | 14.73 | 2.79 |
+| Suite E (Target-Cl) | 17.21 | 2.75 |
+| **Total (Suites A–E)** | **401.44** | **98.98** |
 
-- On well-behaved Suite A airfoils (`NACA 0012`, `2412`, `CST Custom`, `NACA 0012 + Flap`), warmed SwiftFoil sweeps completed 15–33 point polars in **2.4–6.1 s** vs. native Fortran `xfoil.exe`'s **1.4–2.1 s**.
-- Slowest Suite A polar: **NACA 8412** in **169.3 s** (driven by high-camber negative-stall bifurcation retries and continuation sub-stepping).
+- On well-behaved Suite A airfoils (`NACA 0012`, `2412`, `CST Custom`, `NACA 0012 + Flap`), warmed SwiftFoil sweeps completed 15–33 point polars in **2.3–5.4 s** vs. native Fortran `xfoil.exe`'s **1.3–3.1 s**.
+- Slowest Suite A polar: **NACA 8412** in **23.9 s** (driven by high-camber negative-stall bifurcation retries and continuation sub-stepping).
 
 ## Caveats, Limitations & Reference Behavior
 

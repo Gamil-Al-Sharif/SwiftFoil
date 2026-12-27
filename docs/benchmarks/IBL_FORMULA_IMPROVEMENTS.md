@@ -2,7 +2,7 @@
 
 **Dataset:** `C:\Users\gamee\Desktop\XFOIL6.99\tr3\processed_unified_v3\master_unified_data.h5`  
 **Independent Reference:** XFOIL 6.99 (`work_data/xfoil_ref.json`, `594/672` converged reference states)  
-**Retained Benchmark Artifacts:** `baseline_ibl.json`, `work_data/cand7_final_ibl.json` (Pure-IBL), `work_data/cand7_final_hybrid.json` (Hybrid `SwiftFoil + AeroMoE_Net`)
+**Retained Benchmark Artifacts:** `baseline_ibl.json`, `work_data/cand7_final_ibl.json` (Pure-IBL), `work_data/cand7_final_hybrid.json` (Hybrid `SwiftFoil + AeroMoE_Net`), `work_data/cand15_final_ibl.json`, `work_data/cand16_final_ibl.json`, `work_data/cand19_dir_shift_ibl.json` (active Pure-IBL default)
 
 ---
 

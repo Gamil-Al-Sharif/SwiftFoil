@@ -18,9 +18,9 @@ Welcome to the **SwiftFoil** documentation — a high-performance coupled invisc
 | [ARCHITECTURE_AND_PHYSICS.md](ARCHITECTURE_AND_PHYSICS.md) | Coupled linear-vortex panel + IBL formulation, Karman–Tsien compressibility, Drela/`mfoil` closures, $C^\infty$ softplus/hyperbolic regularizations, `stratford.py` early-warning predictor, `AeroMoE_Net` hybrid orchestration, coupled adjoint Schur-complement solver, and Mermaid flow diagrams |
 | [AIRFOILS_AND_DATA.md](AIRFOILS_AND_DATA.md) | Bundled `Airfoils/` database (2,240 `.dat` files + 2 `.pdf` sheets), `.dat` parsing (Selig, Lednicer, MSES), NACA 4/5-digit generation, CST(4,4) weights, smooth C² flaps, curvature paneling, and CSV/JSON polar & nodal export schemas |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Convergence recovery tips (`niglob`, `relax`, `rtol`, `--no-smart`), `AeroMoE_Net` not-found diagnostics, Numba JIT warmup, Windows terminal encoding (`PYTHONUTF8=0`), and FAQ |
-| [BENCHMARKS_AND_VALIDATION.md](BENCHMARKS_AND_VALIDATION.md) | Validation hub summarizing `tests/test_jacobians.py` (17/17), full pytest suite (110/110), pure-IBL & hybrid stress benchmarks (`cand16_final_ibl.json`), and links to deep-dive reports |
+| [BENCHMARKS_AND_VALIDATION.md](BENCHMARKS_AND_VALIDATION.md) | Validation hub summarizing `tests/test_jacobians.py` (17/17), full pytest suite (110/110), pure-IBL & hybrid stress benchmarks (`cand16_final_ibl.json` / `cand19_dir_shift_ibl.json`), and links to deep-dive reports |
 | [XFOIL_COMPARISON.md](XFOIL_COMPARISON.md) | Full automated benchmark comparison against XFOIL 6.99 (Suites A–F, MAE/RMSE tables, and plots in `../comparison_plots/`) |
-| [benchmarks/IBL_FORMULA_IMPROVEMENTS.md](benchmarks/IBL_FORMULA_IMPROVEMENTS.md) | Technical audit of smooth IBL formula modifications, `stratford.py` calibration, envelope estimator, rejected ablations, and `cand15`/`cand16` progression |
+| [benchmarks/IBL_FORMULA_IMPROVEMENTS.md](benchmarks/IBL_FORMULA_IMPROVEMENTS.md) | Technical audit of smooth IBL formula modifications, `stratford.py` calibration, envelope estimator, directional bubble upwinding (`cand19`), rejected ablations, and `baseline` → `cand19` progression |
 
 ---
 

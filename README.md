@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 [![Numba JIT](https://img.shields.io/badge/Numba-JIT%20Accelerated-00A3E0?style=for-the-badge&logo=numba&logoColor=white)](https://numba.pydata.org/)
 [![Tests](https://img.shields.io/badge/Tests-110%2F110%20Passing-2ea44f?style=for-the-badge&logo=pytest&logoColor=white)](docs/BENCHMARKS_AND_VALIDATION.md)
-[![Pure-IBL](https://img.shields.io/badge/Pure--IBL%20Conv-91.37%25%20(614%2F672)-0969da?style=for-the-badge)](docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md)
+[![Pure-IBL](https://img.shields.io/badge/Pure--IBL%20Conv-90.77%25%20(610%2F672)-0969da?style=for-the-badge)](docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md)
 [![Streamlit App](https://img.shields.io/badge/Web%20App-Streamlit-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](docs/WEB_APP_GUIDE.md)
 [![AeroMoE_Net Optional](https://img.shields.io/badge/AeroMoE__Net-Optional%20Hybrid-8957e5?style=for-the-badge)](https://github.com/Gamil-Al-Sharif/AeroMoE_Net)
 
@@ -30,7 +30,7 @@
   - [Interactive Streamlit Web App](#interactive-streamlit-web-app)
   - [Python API](#python-api)
 - [Validation & Benchmarks](#validation--benchmarks)
-  - [Pure-IBL Stress Matrix (`cand16_final_ibl.json`)](#pure-ibl-stress-matrix-cand16_final_ibljson)
+  - [Pure-IBL Stress Matrix (`cand16` / `cand19`)](#pure-ibl-stress-matrix-cand16--cand19)
   - [XFOIL 6.99 Validation](#xfoil-699-validation)
   - [Comparison Plots](#comparison-plots)
 - [Documentation Map](#documentation-map)
@@ -50,7 +50,7 @@
 | Capability | Details |
 | :--- | :--- |
 | **Coupled Panel + IBL Physics** | Linear-vortex panel method with predictor-corrector wake, mass-transpiration viscous-inviscid coupling, and exact Kármán–Tsien compressibility (`0 <= Ma < 1.0`). |
-| **Smooth $C^\infty$ Closures** | Numba `@njit(cache=True)` BL kernels with softplus separation upwinding, smooth wall-slip cap (`0.995`), hyperbolic floors, and **17/17 analytical Jacobians** verified `< 1e-6` vs. central FD. |
+| **Smooth $C^\infty$ Closures** | Numba `@njit(cache=True)` BL kernels with directional softplus separation upwinding (`cand19`), smooth wall-slip cap (`0.995`), hyperbolic floors, and **17/17 analytical Jacobians** verified `< 1e-6` vs. central FD. |
 | **Transition & Roughness** | $e^N$ amplification tracking, Mack's turbulence intensity (`-Tu`) relation, equivalent sand-grain roughness (`-ks`), and XFOIL-parity forced trips (`--xtr TOP BOT`). |
 | **Geometry & Mesh Tools** | NACA 4/5-digit generator, 8-weight Kulfan CST parameterization, Selig/Lednicer/MSES `.dat` parser with auto-healing, trailing-edge flaps (`--flap`), curvature/Cp adaptive refinement (`--adapt`), and **2,240 `.dat` airfoils** (2,242 files incl. 2 PDFs) in `Airfoils/`. |
 | **Smart Continuation & Sweeps** | Automated `--aseq`, `--cseq`, `--rseq`, and `--mseq` sweeps (combinable into multi-D grids), center-outward ordering, Pass-2 neighbor warm-start, closed-form envelope & Stratford separation early-warning (`stratford.py`), and `--cores` multiprocessing. |
@@ -225,7 +225,7 @@ print(f"Cl={foil.post.cl:.4f}  Cd={foil.post.cd:.5f}  Cm={foil.post.cm:.4f}  L/D
 
 # 3. Compute exact discrete coupled adjoint sensitivities
 sens = compute_sensitivities(foil, include_flow=True)
-print("dCl/dalpha =", sens["dCl_dalpha"])
+print("dCl/dalpha =", sens["alpha"]["cl"])
 
 # 4. Run an alpha sweep & export nodal data
 results = foil.run_alpha_sweep(range(-2, 11, 2), verbose=False)
@@ -243,46 +243,47 @@ SwiftFoil is continuously validated through three layers: analytical Jacobian ve
 - **Automated Test Suite (`python -m pytest tests/ -v`):** **`110/110` passed** (`0` failures, `0` skipped, verified with `PYTHONUTF8=0`).
 - **Analytical `@njit` Jacobians (`python -m pytest tests/test_jacobians.py -v`):** **`17/17` passed** (`rel_err < 1e-6` vs. central finite differences at `eps = 1e-7` across 500 stratified physical states).
 
-### Pure-IBL Stress Matrix (`cand16_final_ibl.json`)
+### Pure-IBL Stress Matrix (`cand16` / `cand19`)
 
-Evaluated across **12 airfoils × 4 physical regimes = 672 operating points** against `baseline_ibl.json` (source data: [`work_data/cand16_final_ibl.json`](work_data/cand16_final_ibl.json), full report: [docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md](docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md)):
+Evaluated across **12 airfoils × 4 physical regimes = 672 operating points** against `baseline_ibl.json` (source data: [`work_data/cand16_final_ibl.json`](work_data/cand16_final_ibl.json), [`work_data/cand19_dir_shift_ibl.json`](work_data/cand19_dir_shift_ibl.json), full report: [docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md](docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md)):
 
 | Artifact / Stage | Converged | Conv % | Mean Iters | Mean ms | Median ms | Cl MAE | Cd MAE (cnt) | Cm MAE | Matched $N$ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`baseline_ibl.json` (Before)** | `578/672` | `86.01%` | `186.84` | `12690.5` | `2628.6` | `0.01284` | `15.78` | `0.00276` | `527` |
-| **`cand16_final_ibl.json` (Pure-IBL)** | **`614/672`** | **`91.37%`** | `191.74` | **`7640.9`** | **`1220.7`** | **`0.01256`** | **`15.44`** | **`0.00268`** | **`559`** |
+| `cand16_final_ibl.json` (old ramp) | **`614/672`** | **`91.37%`** | **`191.74`** | `7640.9` | `1220.7` | **`0.01256`** | **`15.44`** | **`0.00268`** | **`559`** |
+| **`cand19_dir_shift_ibl.json` (Active)** | `610/672` | `90.77%` | `218.47` | **`6055.9`** | **`839.4`** | `0.01298` | `17.35` | `0.00282` | `556` |
 | `cand7_final_hybrid.json` (Hybrid + AMN)* | `663/672` | `98.66%` | `254.08` | `12223.2` | `1871.9` | `0.02585` | `24.85` | `0.01042` | `589` |
 
 \* *Hybrid breakdown: `462` pure `IBL`, `141` `IBL+NN`, `60` `AeroMoE` fallback (adds 60 deep post-stall / high-Mach points where neural surrogate error enters the aggregate MAE).*
 
-**Pure-IBL Regime Breakdown (`cand16_final_ibl.json`):**
+**Active Pure-IBL Regime Breakdown (`cand19_dir_shift_ibl.json`):**
 
 | Regime | Conditions | Converged | Conv % | Mean Iters | Median ms |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`low_re`** | `Re = 1.5e5, M = 0.05` | `168/168` | **`100.00%`** | `58.76` | `840.5` |
-| **`cruise`** | `Re = 2.0e6, M = 0.15` | `164/168` | **`97.62%`** | `111.92` | `1932.7` |
-| **`compressible`** | `Re = 6.0e6, M = 0.55` | `115/168` | **`68.45%`** | `557.50` | `15402.6` |
-| **`forced_trip`** | `Re = 1.0e6, M = 0.10, xtr = 0.05/0.10` | `167/168` | **`99.40%`** | `38.79` | `711.6` |
+| **`low_re`** | `Re = 1.5e5, M = 0.05` | `168/168` | **`100.00%`** | `98.69` | `752.8` |
+| **`cruise`** | `Re = 2.0e6, M = 0.15` | `164/168` | **`97.62%`** | `117.49` | `1332.6` |
+| **`compressible`** | `Re = 6.0e6, M = 0.55` | `111/168` | **`66.07%`** | `628.20` | `12124.1` |
+| **`forced_trip`** | `Re = 1.0e6, M = 0.10, xtr = 0.05/0.10` | `167/168` | **`99.40%`** | `29.49` | `491.4` |
 
 ### XFOIL 6.99 Validation
 
-Evaluated directly against **XFOIL 6.99** on commit `1145dea` (`npanel = 160`, Hybrid mode: `allow_amn=True`, `no_smart=False`, `AeroMoE_Net` active) via `python run_xfoil_benchmark.py` (see [`xfoil_benchmark_results.json`](xfoil_benchmark_results.json) and [docs/XFOIL_COMPARISON.md](docs/XFOIL_COMPARISON.md)):
+Evaluated directly against **XFOIL 6.99** on commit `b528468` (`npanel = 160`, Hybrid mode: `allow_amn=True`, `no_smart=False`, `AeroMoE_Net` active) via `python run_xfoil_benchmark.py` (see [`xfoil_benchmark_results.json`](xfoil_benchmark_results.json) and [docs/XFOIL_COMPARISON.md](docs/XFOIL_COMPARISON.md)):
 
-- **Overall Viscous Sweeps (Suites A–E, 446 points):** XFOIL **`420/446 (94.2%)`** · SwiftFoil Physics **`437/446 (98.0%)`** · SwiftFoil Total **`446/446 (100.0%)`** — Solver mix: `IBL: 404`, `IBL+NN: 33`, `AeroMoE: 9`.
-- **Paired Coupled Physics (`n = 413`):** `MAE/RMSE(Cl) = 0.0091 / 0.0355` · `Cd = 12.01 / 70.72 cnt` · `Cm = 0.0017 / 0.0049` · `Xtr_u = 0.0013 / 0.0035 c`.
-- **Paired All incl. `AeroMoE` (`n = 420`):** `MAE/RMSE(Cl) = 0.0101 / 0.0392` · `Cd = 13.66 / 74.59 cnt` · `Cm = 0.0023 / 0.0104` · `Xtr_u = 0.0014 / 0.0037 c`.
-- **Attached Core (Suite A, `-4° <= α <= +10°`, `n = 100` paired physics):** `MAE/RMSE(Cl) = 0.0029 / 0.0038` · `Cd = 1.01 / 2.47 cnt` · `Cm = 0.0007 / 0.0008` · `Xtr_u = 0.0017 / 0.0057 c`.
+- **Overall Viscous Sweeps (Suites A–E, 446 points):** XFOIL **`420/446 (94.2%)`** · SwiftFoil Physics **`444/446 (99.6%)`** · SwiftFoil Total **`446/446 (100.0%)`** — Solver mix: `IBL: 417`, `IBL+NN: 27`, `AeroMoE: 2`.
+- **Paired Coupled Physics (`n = 418`):** `MAE/RMSE(Cl) = 0.0077 / 0.0270` · `Cd = 9.68 / 56.36 cnt` · `Cm = 0.0017 / 0.0052` · `Xtr_u = 0.0014 / 0.0038 c`.
+- **Paired All incl. `AeroMoE` (`n = 420`):** `MAE/RMSE(Cl) = 0.0086 / 0.0318` · `Cd = 10.08 / 56.76 cnt` · `Cm = 0.0022 / 0.0103` · `Xtr_u = 0.0015 / 0.0040 c`.
+- **Attached Core (Suite A, `-4° <= α <= +10°`, `n = 100` paired physics):** `MAE/RMSE(Cl) = 0.0030 / 0.0038` · `Cd = 0.95 / 2.42 cnt` · `Cm = 0.0007 / 0.0008` · `Xtr_u = 0.0018 / 0.0062 c`.
 
 | Suite | Points | XF Conv | SF Phys Conv | Paired $n$ | `Cl` MAE / RMSE | `Cd` MAE / RMSE (cnt) | `Cm` MAE / RMSE | `Xtr_u` MAE | Solver Mix |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **A — 10 Airfoil Families** | `222` | `207/222 (93.2%)` | `215/222 (96.8%)` | `201` | `0.0136 / 0.0504` | `17.78 / 94.20` | `0.0019 / 0.0052` | `0.0014` | `IBL:206, IBL+NN:9, AeroMoE:7` |
-| **B — Reynolds Sweep** | `108` | `102/108 (94.4%)` | `107/108 (99.1%)` | `102` | `0.0054 / 0.0085` | `9.68 / 42.77` | `0.0018 / 0.0053` | `0.0016` | `IBL:99, IBL+NN:8, AeroMoE:1` |
-| **C — Mach Sweep** | `56` | `52/56 (92.9%)` | `55/56 (98.2%)` | `51` | `0.0057 / 0.0073` | `0.89 / 1.42` | `0.0012 / 0.0014` | `0.0011` | `IBL:44, IBL+NN:11, AeroMoE:1` |
-| **D — Transition / Trips / Tu / ks** | `48` | `48/48 (100.0%)` | `48/48 (100.0%)` | `48` | `0.0034 / 0.0040` | `0.84 / 1.37` | `0.0008 / 0.0010` | `0.0005` | `IBL:47, IBL+NN:1` |
-| **E — Target-Cl** | `12` | `11/12 (91.7%)` | `12/12 (100.0%)` | `11` | `0.0000 / 0.0000` | `28.42 / 92.91` | `0.0042 / 0.0113` | `0.0014` | `IBL:8, IBL+NN:4` |
-| **Suites A–E Total (Physics)** | **`446`** | **`420/446 (94.2%)`** | **`437/446 (98.0%)`** | **`413`** | **`0.0091 / 0.0355`** | **`12.01 / 70.72`** | **`0.0017 / 0.0049`** | **`0.0013`** | `IBL:404, IBL+NN:33, AeroMoE:9` |
+| **A — 10 Airfoil Families** | `222` | `207/222 (93.2%)` | `222/222 (100.0%)` | `207` | `0.0106 / 0.0377` | `13.68 / 72.78` | `0.0019 / 0.0047` | `0.0016` | `IBL:218, IBL+NN:4` |
+| **B — Reynolds Sweep** | `108` | `102/108 (94.4%)` | `108/108 (100.0%)` | `102` | `0.0055 / 0.0088` | `11.14 / 47.61` | `0.0023 / 0.0079` | `0.0016` | `IBL:101, IBL+NN:7` |
+| **C — Mach Sweep** | `56` | `52/56 (92.9%)` | `54/56 (96.4%)` | `50` | `0.0056 / 0.0069` | `0.65 / 1.05` | `0.0012 / 0.0014` | `0.0012` | `IBL:41, IBL+NN:13, AeroMoE:2` |
+| **D — Transition / Trips / Tu / ks** | `48` | `48/48 (100.0%)` | `48/48 (100.0%)` | `48` | `0.0036 / 0.0043` | `0.74 / 1.18` | `0.0008 / 0.0010` | `0.0005` | `IBL:45, IBL+NN:3` |
+| **E — Target-Cl** | `12` | `11/12 (91.7%)` | `12/12 (100.0%)` | `11` | `0.0000 / 0.0000` | `1.14 / 2.78` | `0.0008 / 0.0009` | `0.0007` | `IBL:12` |
+| **Suites A–E Total (Physics)** | **`446`** | **`420/446 (94.2%)`** | **`444/446 (99.6%)`** | **`418`** | **`0.0077 / 0.0270`** | **`9.68 / 56.36`** | **`0.0017 / 0.0052`** | **`0.0014`** | `IBL:417, IBL+NN:27, AeroMoE:2` |
 
-*Auxiliary checks (excluded from the 446-point total):* Suite E Inviscid (`18/18` converged, `Cl MAE/RMSE = 0.00017 / 0.00020`, `Cm = 0.00002 / 0.00003`); Suite B Zero-Lift `Cl = 0` (`48/48` SF Phys vs `44/48` XF; NACA 0012/2412/4412 `n=35`: `Cd = 0.48 / 0.85 cnt`, `MAE(α) = 0.012°`); Suite F Nodal (`IBL`) NACA 2412 `α=4°, M=0.2`: `Cl = 0.7369` vs `0.7314`, `Cd = 70.66` vs `70.80 cnt`, `Xtr_u = 0.386` vs `0.387`; Eppler 387 `α=6°, Re=2e5`: `Cl = 1.0597` vs `1.0598`, `Cd = 130.38` vs `129.20 cnt`, `Xtr_u = 0.518` vs `0.510`.
+*Auxiliary checks (excluded from the 446-point total):* Suite E Inviscid (`18/18` converged, `Cl MAE/RMSE = 0.00017 / 0.00020`, `Cm = 0.00002 / 0.00003`); Suite B Zero-Lift `Cl = 0` (`48/48` SF Phys vs `44/48` XF; NACA 0012/2412/4412 `n=35`: `Cd = 0.45 / 0.89 cnt`, `MAE(α) = 0.011°`); Suite F Nodal (`IBL`) NACA 2412 `α=4°, M=0.2`: `Cl = 0.7369` vs `0.7314`, `Cd = 70.67` vs `70.80 cnt`, `Xtr_u = 0.386` vs `0.387`; Eppler 387 `α=6°, Re=2e5`: `Cl = 1.0595` vs `1.0598`, `Cd = 130.31` vs `129.20 cnt`, `Xtr_u = 0.518` vs `0.510`.
 
 Full report: [docs/XFOIL_COMPARISON.md](docs/XFOIL_COMPARISON.md) · Root summary: [XFOIL_COMPARISON.md](XFOIL_COMPARISON.md)
 
@@ -318,7 +319,7 @@ Full report: [docs/XFOIL_COMPARISON.md](docs/XFOIL_COMPARISON.md) · Root summar
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Convergence tuning, `AeroMoE_Net` discovery issues, Numba warmup, and FAQ |
 | [docs/BENCHMARKS_AND_VALIDATION.md](docs/BENCHMARKS_AND_VALIDATION.md) | Validation hub summarizing tests, Jacobians, stress matrix, and XFOIL parity |
 | [docs/XFOIL_COMPARISON.md](docs/XFOIL_COMPARISON.md) | Detailed Suite A–F XFOIL 6.99 comparison report with embedded plots |
-| [docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md](docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md) | Formula discovery, derivatives, zero-leakage audit, and `cand1–cand16` progression |
+| [docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md](docs/benchmarks/IBL_FORMULA_IMPROVEMENTS.md) | Formula discovery, derivatives, zero-leakage audit, `cand1–cand22` & coupling ablations |
 
 ---
 
@@ -397,7 +398,7 @@ SwiftFoil/
 │   ├── discover_separation_formula.py
 │   ├── fit_envelope_formulas.py
 │   └── mine_hdf5_diagnostics.py
-├── work_data/                    # Retained benchmark artifacts (cand16, hybrid, refs)
+├── work_data/                    # Retained benchmark artifacts (cand16, cand19, hybrid, refs)
 ├── run_xfoil_benchmark.py        # Reproducible XFOIL 6.99 comparison harness
 ├── XFOIL_COMPARISON.md           # Concise root pointer to docs/XFOIL_COMPARISON.md
 ├── baseline_ibl.json             # Baseline Pure-IBL benchmark snapshot

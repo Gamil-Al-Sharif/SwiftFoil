@@ -2,7 +2,7 @@
 
 > **Full report moved to [`docs/XFOIL_COMPARISON.md`](docs/XFOIL_COMPARISON.md).** This root summary is kept for backwards compatibility with existing links and references.
 
-Benchmarked on commit `1145dea` against XFOIL `6.99` (`xfoil.exe`) using identical 160-panel coordinates (`Hybrid (AeroMoE_Net Active)`, `2026-12-19 02:11 UTC`).
+Benchmarked on commit `b528468` against XFOIL `6.99` (`xfoil.exe`) using identical 160-panel coordinates (`Hybrid (AeroMoE_Net Active)`, `2026-12-27 09:06 UTC`).
 
 ## Headline Metrics (Suites A–E Viscous Sweeps)
 
@@ -10,12 +10,12 @@ Benchmarked on commit `1145dea` against XFOIL `6.99` (`xfoil.exe`) using identic
 | :--- | :---: | :---: |
 | Operating Points Evaluated | **446** | **100 paired** |
 | XFOIL 6.99 Converged | **420/446 (94.2%)** | — |
-| SwiftFoil Physics Converged (`IBL` / `IBL+NN`) | **437/446 (98.0%)** | — |
+| SwiftFoil Physics Converged (`IBL` / `IBL+NN`) | **444/446 (99.6%)** | — |
 | SwiftFoil Total Converged (incl. `AeroMoE`) | **446/446 (100.0%)** | — |
-| $\text{MAE}(C_l)$ / $\text{RMSE}(C_l)$ | **0.0091** / 0.0355 | **0.0029** / 0.0038 |
-| $\text{MAE}(C_d)$ / $\text{RMSE}(C_d)$ (counts) | **12.01** / 70.72 | **1.01** / 2.47 |
-| $\text{MAE}(C_m)$ / $\text{RMSE}(C_m)$ | **0.0017** / 0.0049 | **0.0007** / 0.0008 |
-| $\text{MAE}(X_{tr,u})$ / $\text{RMSE}(X_{tr,u})$ (c) | **0.0013** / 0.0035 | **0.0017** / 0.0057 |
+| $\text{MAE}(C_l)$ / $\text{RMSE}(C_l)$ | **0.0077** / 0.0270 | **0.0030** / 0.0038 |
+| $\text{MAE}(C_d)$ / $\text{RMSE}(C_d)$ (counts) | **9.68** / 56.36 | **0.95** / 2.42 |
+| $\text{MAE}(C_m)$ / $\text{RMSE}(C_m)$ | **0.0017** / 0.0052 | **0.0007** / 0.0008 |
+| $\text{MAE}(X_{tr,u})$ / $\text{RMSE}(X_{tr,u})$ (c) | **0.0014** / 0.0038 | **0.0018** / 0.0062 |
 
 ### Quick Links
 - [Full Multi-Parameter Benchmark Report (`docs/XFOIL_COMPARISON.md`)](docs/XFOIL_COMPARISON.md)

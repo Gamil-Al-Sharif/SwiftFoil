@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Expanded `pyproject.toml` metadata (authors, license, keywords, classifiers, URLs, and `[scripts]` optional extra for `h5py`).
 
 ### Changed
+- Removed all `AeroMoE_Net` weight-variant/version options (`--amn-variant`, `amn_variant`, `set_model_variant`, `get_model_variant`, `swa`/`best`) to align with the external `AeroMoE_Net` export checkpoints (`export_AeroMoE_Net_master_{128,256,512}.npz` + `AeroMoE_Net_unified_scalers.npz`) (`b528468`).
+- Refreshed XFOIL 6.99 benchmark (`b528468`): coupled physics convergence jumped from `437/446 (98.0%)` to **`444/446 (99.6%)`** (`IBL: 417`, `IBL+NN: 27`, `AeroMoE: 2`), `MAE(Cl) = 0.0077`, `MAE(Cd) = 9.68 cnt` (`0.95 cnt` on attached core), with `100%` physics convergence on Suites A, B, D, and E (Target-`Cl` `Cd MAE` fell `28.42 -> 1.14 cnt`).
+- Clipped `neural_init.py` `ue_bal` overlay to `_kt_max_ue(0.90)` for `Minf > 0.0` (`ba83c58`), added directional separation-bubble upwinding (`cand19`, `3965e77`, `07d9c45`), clamped 64→N neural `PchipInterpolator` queries, widened `CL` fallback brackets to `[-25, 25]`, and fixed `AeroMoE+IBL` near-wake/stagnation seeding (`843296c`).
+- Fixed `README.md` adjoint quickstart key (`sens["alpha"]["cl"]`) and refreshed docs to reflect `cand19` + `_kt_max_ue(0.90)`.
 - Removed direct `pillow` entry from `[project.optional-dependencies].app` (not directly imported by `app.py`; installed transitively by Streamlit).
 
 ## [1.0.0] - 2026-12-19

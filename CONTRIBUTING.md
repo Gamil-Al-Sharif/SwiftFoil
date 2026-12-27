@@ -55,7 +55,7 @@ When modifying boundary-layer closures (`swiftfoil/boundary_layer.py`), viscous 
 
 - **Always verify analytical Jacobians** via `python -m pytest tests/test_jacobians.py -v` (all 17 checks must stay `< 1e-6` relative error).
 - **Do not commit large `.npz` datasets, `xfoil.exe`, or personal `AeroMoE_Net_path.txt` files.** Keep local scratch files covered by `.gitignore`.
-- **Compare against the Pure-IBL frontier** using `scripts/benchmark_ibl_suite.py` and document any trade-offs against `baseline_ibl.json` and `work_data/cand16_final_ibl.json`.
+- **Compare against the Pure-IBL frontier** using `scripts/benchmark_ibl_suite.py` and document any trade-offs against `baseline_ibl.json`, `work_data/cand16_final_ibl.json`, and `work_data/cand19_dir_shift_ibl.json`.
 
 ## Coding Guidelines
 

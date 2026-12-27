@@ -119,7 +119,7 @@ To eliminate piecewise derivative kinks that stalled Newton near separation and 
 
 | Kernel | Modification | Benefit |
 | :--- | :--- | :--- |
-| `_get_upw_njit` | Softplus ramp at $H_{k2} = 2.8$ ($s = 0.20$) replacing `max(0, Hk2 - 2.8)` | Smooth upwinding gradients across separation onset |
+| `_get_upw_njit` | Softplus ramp at $H_{k2} = 2.8$ ($s = 0.20$) blended down to $C_{\text{fall}} = 2.0$ on steep reattaching laminar bubbles ($d_0 = 0.80, w_0 = 0.20$, `cand19`) | Smooth upwinding gradients across separation onset without over-upwinding bubble reattachment |
 | `_get_Us_njit` | Softplus wall-slip cap toward $u_{\text{cap}} = 0.995$ ($s_u = 0.010$) | Preserves attached identity while keeping non-zero Jacobian near separation |
 | `_get_cteq_njit` | Hyperbolic lower-bound floor $\phi_\varepsilon(H_{kc}; 0.01)$ ($\varepsilon = 2\times 10^{-3}$) | Smooth derivative around equilibrium clamp |
 | `_get_Hs_njit` | Hyperbolic floors $\phi_{10}(Re_\theta; 400)$ and $\phi_5(Re_\theta; 200)$ | Smooth low-Re shape-factor derivatives |
@@ -150,7 +150,7 @@ Predicts zero-lift angle $\alpha_0$, lift slope $dC_l/d\alpha$, and positive/neg
 When `oper.allow_amn=True` and `(Re, Ma)` lies inside `[8e3, 3.5e7] x [0.0, 0.80]`, `_smart_step_alpha` and `_smart_step_cl` follow a strict **physics-first** ladder:
 
 1. **Phase 1 / 1.5:** Warm-start from a previously converged physics state (if $|\Delta\alpha| < 1.5^\circ$ and same `(Re, Ma, Ncrit)`), else direct pure-math coupled Newton (`IBL`).
-2. **Phase 2 (`IBL+NN`):** If direct Newton fails, `apply_neural_overlay()` solves the safe transpiration system for viscous-decambered `Ue_bal`, shifts `Istag`, marches Falkner–Skan/laminar/wake BLs, and injects neural `(theta, H, Ctau_eq)` wherever transition/separation marching stalls — then converges the full **exact coupled Newton solver**.
+2. **Phase 2 (`IBL+NN`):** If direct Newton fails, `apply_neural_overlay()` solves the safe transpiration system for viscous-decambered `Ue_bal` (clipped to `_kt_max_ue(M.param, 0.90)` for `Minf > 0.0`), shifts `Istag`, marches Falkner–Skan/laminar/wake BLs, and injects neural `(theta, H, Ctau_eq)` wherever transition/separation marching stalls — then converges the full **exact coupled Newton solver**.
 3. **Phase 3 (Continuation & Cliff Leaps):** Envelope-anchored alpha continuation with quadratic/linear Lagrangian state predictors, `_kt_max_ue` clipping, and bifurcation cliff leaps (`_leap_alpha_cliff`).
 4. **Phase 4 (`AeroMoE` Fallback):** Only if physics is exhausted and `oper.allow_amn_fallback=True`, populates forces and distributions from pure `AeroMoE_Net` and marks `post.is_neural_result = True` and `post.solver_source = "AeroMoE"`.
 

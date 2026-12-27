@@ -11,7 +11,7 @@ SwiftFoil is continuously validated across three independent layers: analytical 
 | Report | Scope |
 | :--- | :--- |
 | **[XFOIL_COMPARISON.md](XFOIL_COMPARISON.md)** | Automated comparison against external **XFOIL 6.99** across Suites A–F (NACA families, CST/flaps, Reynolds & `Cl=0` sweeps, Mach compressibility, transition/`Ncrit`/trips/`Tu`/`ks`, target `Cl` & inviscid, BL profiles) with 7 embedded plots in `../comparison_plots/` |
-| **[benchmarks/IBL_FORMULA_IMPROVEMENTS.md](benchmarks/IBL_FORMULA_IMPROVEMENTS.md)** | Mathematical derivations of $C^\infty$ softplus/hyperbolic IBL closures, `stratford.py` calibration (zero-leakage 85/15 CST split), envelope estimator, rejected ablations, and `baseline` → `cand7` → `cand15` → `cand16` progression |
+| **[benchmarks/IBL_FORMULA_IMPROVEMENTS.md](benchmarks/IBL_FORMULA_IMPROVEMENTS.md)** | Mathematical derivations of $C^\infty$ softplus/hyperbolic IBL closures, `stratford.py` calibration (zero-leakage 85/15 CST split), envelope estimator, directional bubble upwinding (`cand19`), `neural_init` Karman–Tsien overlay guard, rejected ablations, and `baseline` → `cand19` progression |
 
 ---
 
@@ -71,22 +71,23 @@ Metrics verified directly from `baseline_ibl.json`, `work_data/cand7_final_ibl.j
 | `baseline_ibl.json` | Pure-IBL | `86.01%` (`578/672`) | `186.84` | `2628.6` | `12690.5` | `0.01284` | `15.78` | `0.00276` | `527` |
 | `work_data/cand7_final_ibl.json` | Pure-IBL | `89.14%` (`599/672`) | `222.89` | `1618.5` | `8257.9` | `0.01271` | `15.49` | `0.00274` | `545` |
 | `work_data/cand15_final_ibl.json` | Pure-IBL | `91.67%` (`616/672`) | `197.56` | `1124.7` | `7686.1` | `0.01256` | `15.42` | `0.00268` | `559` |
-| **`work_data/cand16_final_ibl.json`** | **Pure-IBL (latest)** | **`91.37%` (`614/672`)** | **`191.74`** | **`1220.7`** | **`7640.9`** | **`0.01256`** | `15.44` | **`0.00268`** | **`559`** |
+| `work_data/cand16_final_ibl.json` | Pure-IBL (old ramp) | `91.37%` (`614/672`) | **`191.74`** | `1220.7` | `7640.9` | **`0.01256`** | `15.44` | **`0.00268`** | **`559`** |
+| **`work_data/cand19_dir_shift_ibl.json`** | **Pure-IBL (active default)** | `90.77%` (`610/672`) | `218.47` | **`839.4`** | **`6055.9`** | `0.01298` | `17.35` | `0.00282` | `556` |
 | `work_data/cand7_final_hybrid.json` | Hybrid (`+AeroMoE_Net`) | **`98.66%` (`663/672`)** | `254.08` | `1871.9` | `12223.2` | `0.02585`* | `24.85`* | `0.01042`* | `589` |
 
 \* *Hybrid mode adds `60` deep separated/post-stall states via `AeroMoE` fallback (sources: `462` `IBL`, `141` `IBL+NN`, `60` `AeroMoE`). See [benchmarks/IBL_FORMULA_IMPROVEMENTS.md](benchmarks/IBL_FORMULA_IMPROVEMENTS.md) for the exact breakdown.*
 
-### Latest Pure-IBL Regime Breakdown (`work_data/cand16_final_ibl.json`)
+### Active Pure-IBL Regime Breakdown (`work_data/cand19_dir_shift_ibl.json`)
 
 | Regime | Converged | Conv % | Mean Iters | P95 Iters | Median ms | Mean ms |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `low_re` (`Re=1.5e5, M=0.05`) | `168/168` | **`100.00%`** | `58.76` | `251.65` | `840.5` | `2473.1` |
-| `cruise` (`Re=2.0e6, M=0.15`) | `164/168` | **`97.62%`** | `111.92` | `346.65` | `1932.7` | `4600.8` |
-| `compressible` (`Re=6.0e6, M=0.55`) | `115/168` | **`68.45%`** | `557.50` | `1475.00` | `15402.6` | `21293.7` |
-| `forced_trip` (`Re=1.0e6, M=0.10`) | `167/168` | **`99.40%`** | `38.79` | `179.00` | `711.6` | `2196.1` |
-| **All Regimes** | **`614/672`** | **`91.37%`** | **`191.74`** | **`1073.70`** | **`1220.7`** | **`7640.9`** |
+| `low_re` (`Re=1.5e5, M=0.05`) | `168/168` | **`100.00%`** | `98.69` | `374.85` | `752.8` | `2884.4` |
+| `cruise` (`Re=2.0e6, M=0.15`) | `164/168` | **`97.62%`** | `117.49` | `329.60` | `1332.6` | `3468.7` |
+| `compressible` (`Re=6.0e6, M=0.55`) | `111/168` | **`66.07%`** | `628.20` | `1796.00` | `12124.1` | `16706.4` |
+| `forced_trip` (`Re=1.0e6, M=0.10`) | `167/168` | **`99.40%`** | `29.49` | `87.15` | `491.4` | `1164.1` |
+| **All Regimes** | **`610/672`** | **`90.77%`** | **`218.47`** | **`1306.00`** | **`839.4`** | **`6055.9`** |
 
-Remaining Pure-IBL failures (`58/672`): `timeout = 41`, `limit-cycle = 6`, `NaN = 6`, `stagnation = 5`.
+Remaining Pure-IBL failures (`62/672`): `limit-cycle = 23`, `stagnation = 18`, `timeout = 17` (`-58.5%` vs `cand16`'s `41`), `NaN = 3`, `Jacobian singularity = 1`. Compared with `cand16_final_ibl.json`, directional bubble upwinding (`cand19`) resolves `NACA 8412 -7.5°..-8.5°`, `NACA 7412 -9.5°`, and `NACA 9412 -7.0°` in pure `IBL` and cuts median wall-clock time by `31.2%` (`1220.7 → 839.4 ms`).
 
 ### Reproducing Benchmarks
 
