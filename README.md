@@ -252,9 +252,10 @@ Evaluated across **12 airfoils × 4 physical regimes = 672 operating points** ag
 | **`baseline_ibl.json` (Before)** | `578/672` | `86.01%` | `186.84` | `12690.5` | `2628.6` | `0.01284` | `15.78` | `0.00276` | `527` |
 | `cand16_final_ibl.json` (old ramp) | **`614/672`** | **`91.37%`** | **`191.74`** | `7640.9` | `1220.7` | **`0.01256`** | **`15.44`** | **`0.00268`** | **`559`** |
 | **`cand19_dir_shift_ibl.json` (Active)** | `610/672` | `90.77%` | `218.47` | **`6055.9`** | **`839.4`** | `0.01298` | `17.35` | `0.00282` | `556` |
-| `cand7_final_hybrid.json` (Hybrid + AMN)* | `663/672` | `98.66%` | `254.08` | `12223.2` | `1871.9` | `0.02585` | `24.85` | `0.01042` | `589` |
+| `cand7_final_hybrid.json` (Hybrid prev.) | `663/672` | `98.66%` | `254.08` | `12223.2` | `1871.9` | `0.02585` | `24.85` | `0.01042` | `589` |
+| **`cand19_hybrid.json` (Hybrid latest)*** | **`671/672`** | **`99.85%`** | **`207.46`** | **`6466.3`** | **`904.6`** | `0.02636` | `24.95` | `0.01042` | **`593`** |
 
-\* *Hybrid breakdown: `462` pure `IBL`, `141` `IBL+NN`, `60` `AeroMoE` fallback (adds 60 deep post-stall / high-Mach points where neural surrogate error enters the aggregate MAE).*
+\* *Latest hybrid breakdown (`cand19_hybrid.json`): **`516` pure `IBL`**, `101` `IBL+NN`, `54` `AeroMoE` fallback (`1` timeout: `s1223` `compressible`); `low_re` `168/168`, `cruise` `168/168`, `forced_trip` `168/168`, `compressible` `167/168` (`99.40%`). Median latency dropped **`51.7%`** vs. `cand7_final_hybrid.json` (`1871.9 → 904.6 ms`).*
 
 **Active Pure-IBL Regime Breakdown (`cand19_dir_shift_ibl.json`):**
 

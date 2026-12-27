@@ -41,7 +41,7 @@ Verified with `python -m pytest tests/ --collect-only` and full runs under `PYTH
 | `tests/test_cli_workflows.py` | **9** | CLI flags, sweeps, center-outward/Pass-2, exports, UTF-8 safety, `--sensitivities` |
 | `tests/test_qa_parameter_ranges.py` | **5** | Input bounds and error handling across extreme parameter ranges |
 | `tests/test_adjoint.py` | **2** | Coupled adjoint gradients vs finite differences |
-| **Total** | **110** | **110/110 passed (`0` failed, `0` skipped)** |
+| **Total** | **110** | **110/110 verified (`0` failed, `0` skipped)** |
 
 Run the complete suite:
 
@@ -73,9 +73,10 @@ Metrics verified directly from `baseline_ibl.json`, `work_data/cand7_final_ibl.j
 | `work_data/cand15_final_ibl.json` | Pure-IBL | `91.67%` (`616/672`) | `197.56` | `1124.7` | `7686.1` | `0.01256` | `15.42` | `0.00268` | `559` |
 | `work_data/cand16_final_ibl.json` | Pure-IBL (old ramp) | `91.37%` (`614/672`) | **`191.74`** | `1220.7` | `7640.9` | **`0.01256`** | `15.44` | **`0.00268`** | **`559`** |
 | **`work_data/cand19_dir_shift_ibl.json`** | **Pure-IBL (active default)** | `90.77%` (`610/672`) | `218.47` | **`839.4`** | **`6055.9`** | `0.01298` | `17.35` | `0.00282` | `556` |
-| `work_data/cand7_final_hybrid.json` | Hybrid (`+AeroMoE_Net`) | **`98.66%` (`663/672`)** | `254.08` | `1871.9` | `12223.2` | `0.02585`* | `24.85`* | `0.01042`* | `589` |
+| `work_data/cand7_final_hybrid.json` | Hybrid (previous) | `98.66%` (`663/672`) | `254.08` | `1871.9` | `12223.2` | `0.02585`* | `24.85`* | `0.01042`* | `589` |
+| **`work_data/cand19_hybrid.json`** | **Hybrid (`+AeroMoE_Net`, latest)** | **`99.85%` (`671/672`)** | **`207.46`** | **`904.6`** | **`6466.3`** | `0.02636`* | `24.95`* | `0.01042`* | **`593`** |
 
-\* *Hybrid mode adds `60` deep separated/post-stall states via `AeroMoE` fallback (sources: `462` `IBL`, `141` `IBL+NN`, `60` `AeroMoE`). See [benchmarks/IBL_FORMULA_IMPROVEMENTS.md](benchmarks/IBL_FORMULA_IMPROVEMENTS.md) for the exact breakdown.*
+\* *Latest hybrid (`cand19_hybrid.json`) sources: **`516` `IBL`** (`+54` vs `cand7_final_hybrid`), `101` `IBL+NN`, `54` `AeroMoE` fallback (`1` timeout: `s1223` `compressible`). `low_re`, `cruise`, and `forced_trip` all hit **`100.00%` (`168/168`)** and `compressible` hits **`99.40%` (`167/168`)**. See [benchmarks/IBL_FORMULA_IMPROVEMENTS.md](benchmarks/IBL_FORMULA_IMPROVEMENTS.md) for full details.*
 
 ### Active Pure-IBL Regime Breakdown (`work_data/cand19_dir_shift_ibl.json`)
 

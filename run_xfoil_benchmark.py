@@ -1404,7 +1404,9 @@ def write_markdown_report(data: Dict[str, Any], plot_paths: Dict[str, str]) -> N
         "`_preseed_neural_polar` enabled when `AeroMoE_Net` is installed and within domain). "
         "Points that converge purely in the Newton IBL solver are labeled `IBL`; points that used neural initialization to reach a converged coupled physics residual are labeled `IBL+NN`; "
         "points where physics did not converge and fell back to the neural surrogate are labeled `AeroMoE` and **excluded from physics-only error metrics**. "
-        "For the **strictly pure-IBL (`--no-amn`)** benchmark across the 672-case stress suite (`614/672 = 91.37%`), see [IBL Formula Improvements](benchmarks/IBL_FORMULA_IMPROVEMENTS.md).\n"
+        "For the **strictly pure-IBL (`--no-amn`)** benchmark across the 672-case stress suite "
+        "(active `cand19`: `610/672 = 90.77%`, `839.4 ms` median; `cand16`: `614/672 = 91.37%`), "
+        "see [IBL Formula Improvements](benchmarks/IBL_FORMULA_IMPROVEMENTS.md).\n"
     )
 
     lines.append("### Run Environment & Metadata\n")

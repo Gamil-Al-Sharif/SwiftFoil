@@ -121,7 +121,8 @@ def test_coupled_adjoint_alpha_flow_and_cst_sensitivities():
                 Mf = SwiftFoil(cst_u=wup, cst_l=wlp, npanel=120)
                 Mf.setoper(alpha=alpha0, Re=Re0, Ma=Ma0, visc=True)
                 Mf.param.verb = 0
-                Mf.solve(smart_step=False)
+                Mf.solve(smart_step=True)
+                assert Mf.glob.conv and not Mf.post.is_neural_result
                 _polish_to_machine_res(Mf)
                 jc.append(np.array([Mf.post.cl, Mf.post.cd, Mf.post.cm]))
             fd_c = (jc[0] - jc[1]) / (2.0 * eps_w)

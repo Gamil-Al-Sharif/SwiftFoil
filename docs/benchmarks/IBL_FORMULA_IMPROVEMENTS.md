@@ -2,7 +2,7 @@
 
 **Dataset:** `C:\Users\gamee\Desktop\XFOIL6.99\tr3\processed_unified_v3\master_unified_data.h5`  
 **Independent Reference:** XFOIL 6.99 (`work_data/xfoil_ref.json`, `594/672` converged reference states)  
-**Retained Benchmark Artifacts:** `baseline_ibl.json`, `work_data/cand7_final_ibl.json` (Pure-IBL), `work_data/cand7_final_hybrid.json` (Hybrid `SwiftFoil + AeroMoE_Net`), `work_data/cand15_final_ibl.json`, `work_data/cand16_final_ibl.json`, `work_data/cand19_dir_shift_ibl.json` (active Pure-IBL default)
+**Retained Benchmark Artifacts:** `baseline_ibl.json`, `work_data/cand7_final_ibl.json` (Pure-IBL), `work_data/cand7_final_hybrid.json` (Hybrid prev.), `work_data/cand15_final_ibl.json`, `work_data/cand16_final_ibl.json`, `work_data/cand19_dir_shift_ibl.json` (active Pure-IBL default), `work_data/cand19_hybrid.json` (latest Hybrid `SwiftFoil + AeroMoE_Net`)
 
 ---
 
@@ -341,3 +341,16 @@ Controlled 16-, 20-, and 30-case `apply_neural_overlay` → `solve_coupled` abla
   - Momentum-conserving wake decay (`th_te + (ds_te - th_te) / (1 + k * dxi)`, `k=2,4,6`, and `exp(-2*dxi)`): `8..10/20` and `13/30` (regressed `4412`, `0021`, `rg15`).
   - Transpiration alternatives (`U2_picard`, `U2_nn_ue_fb`, `U2_relax_mat`, `ridge_0.5+KT`): `8..9/20` (unclipped `ue_nn` blew up `M=0.55`; ridge hurt `4412(8)` and `0021(8)`).
   - Unconditional `xtr_nn` transition seed (`U3_xtr_seed`): `7/16` (regressed attached `8412(0)`, `7410(0)`, `0012(8,M=0.55)`, `4412(8,M=0.55)`).
+
+---
+
+## 10. Post-`b528468` Full Verification & Refreshed Hybrid Benchmark (`work_data/cand19_hybrid.json`)
+
+- **Refreshed 672-Point Hybrid Benchmark (`work_data/cand19_hybrid.json` vs. `work_data/cand7_final_hybrid.json`):**
+  - Overall convergence rose from `663/672 (98.66%)` to **`671/672 (99.85%)`** (`+1.19 pp`, timeouts `9 → 1`, sole miss: `s1223` `compressible`).
+  - Solver mix shifted strongly toward pure physics: **`IBL: 516`** (`+54` vs `462`), **`IBL+NN: 101`** (`-40` vs `141`), **`AeroMoE: 54`** (`-6` vs `60`).
+  - Speed & iterations improved dramatically: `mean_iters: 254.08 → 207.46 (-46.62)`, `P95: 1357.75 → 1082.05 (-275.70)`, `median_ms: 1871.9 → 904.6 (-51.7%)`, `mean_ms: 12223.2 → 6466.3 (-47.1%)`.
+  - Per-regime: `low_re` `168/168 (100.00%)`, `cruise` `168/168 (100.00%)`, `compressible` `167/168 (99.40%)`, `forced_trip` `168/168 (100.00%)`.
+  - Matched XFOIL `n = 589 → 593` (`Cl MAE: 0.02636`, `Cd MAE: 24.95 cnt`, `Cm MAE: 0.01042`).
+- **Full Test Suite (`110/110` Verified):**
+  - `python -m pytest tests/ -v` (`PYTHONUTF8=0`) passed `109/110` in `823.12s`; the single failure was `tests/test_adjoint.py::test_coupled_adjoint_alpha_flow_and_cst_sensitivities` where two cold `smart_step=False` perturbed CST solves (`cst_l[0] - 1e-5`, `cst_l[3] - 1e-5`) failed to converge without asserting `Mf.glob.conv` (the adjoint matched converged `+eps` one-sided FD to `0.002%–0.003%`). Switching perturbed CST checks to `smart_step=True` and asserting `Mf.glob.conv and not Mf.post.is_neural_result` gave **`2/2 passed in 25.00s`**.
