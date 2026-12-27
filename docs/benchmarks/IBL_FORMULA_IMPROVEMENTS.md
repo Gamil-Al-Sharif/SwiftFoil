@@ -322,3 +322,9 @@ Targeted diagnosis of the remaining Pure-IBL failure modes in `cand7_final_ibl.j
 | **`cand19_dir_shift_ibl.json` (`d0=0.80, w0=0.20`)** | `90.77%` (`610/672`) | `218.47 / 1306.00` | **`6055.9 / 839.4`** | **`17 / 3`** | `0.01298 / 17.35 / 0.00282` | `556` |
 
 - `cand19` resolves `NACA 8412 -7.5°` (`0.0865, 0.01450` vs XFOIL `0.0844, 0.01453`), `-8.0°`, `-8.5°` (`0.0874, 0.07431` vs XFOIL `0.0817, 0.08163`), `NACA 7412 -9.5°`, and `NACA 9412 -7.0°` (`0.2444, 0.01579` vs XFOIL `0.2440, 0.01528`) in pure `IBL`, cutting median runtime by `31.2%` and timeouts by `58.5%` vs `cand16`.
+- **Additional clean-cache ablations (rejected, `cand19` retained as Pareto optimum):**
+  - `C_fall = 3.0` (`d0=0.80, w0=0.20`): recovered `4412fl cp 4` (`1.26s`) and `sd7037 cp -6` (`25.09s`), but broke `7412 -9.5°` and `sd7037 lr 16°`.
+  - `s_sep = 8.0` gate (`Hk2 > 8.0` kept on `C_rise`): `17/17` Jacobians, recovered cold `sd7037 cp -6`, but did not lift `sd7037 lr 16°` (`0.14170`) or `4412fl cp 4` / `7412 cp 10`.
+  - `cand21` (`d0=2.50, w0=0.40`): `606/672 (90.18%)`, `low_re` `165/168`, `cruise` `165/168`, `compressible` `109/168` (`4412fl` `10/14`, `s1223` `41/56`), `mean/med = 5801.7 / 723.8 ms`, `timeouts = 14`, `NaN = 2`, `Cd MAE = 16.97 cnt`.
+  - `cand22` (`d0=1.60, w0=0.30`): `609/672 (90.62%)`, `low_re` `166/168`, `cruise` `165/168`, `compressible` `111/168`, `mean/med = 6613.7 / 850.3 ms`, `timeouts = 28`, `NaN = 4`, `Cd MAE = 17.18 cnt`.
+  - **Cache note:** `swiftfoil/viscous.py`'s `@njit(cache=True)` functions inline `_get_upw_njit`, so clearing `swiftfoil/__pycache__/*.nbc` and `*.nbi` is required whenever `boundary_layer.py` is edited in isolation.
